@@ -1,0 +1,24 @@
+[package]
+name = "limen-gateway"
+description = "Limen agent traffic control plane: HTTP gateway and CLI"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+limen-core.workspace = true
+limen-audit.workspace = true
+limen-cache.workspace = true
+limen-mcp.workspace = true
+limen-bus.workspace = true
+limen-trace.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true
+axum.workspace = true
+clap.workspace = true
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }

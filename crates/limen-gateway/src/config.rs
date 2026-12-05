@@ -1,0 +1,129 @@
+//! Gateway configuration. Everything has a safe default so `limen serve`
+//! works with no flags.
+
+use limen_audit::Policy;
+use limen_cache::ModelSpec;
+use limen_core::{LimenError, Result};
+use limen_mcp::ToolDescriptor;
+use serde::{Deserialize, Serialize};
+use std::path::Path;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GatewayConfig {
+    #[serde(default)]
+    pub policy: Option<Policy>,
+    #[serde(default)]
+    pub models: Option<Vec<ModelSpec>>,
+    #[serde(default = "default_cache_capacity")]
+    pub cache_capacity_bytes: u64,
+    #[serde(default = "default_cache_ttl")]
+    pub cache_ttl_ms: u128,
+    #[serde(default = "default_bus_capacity")]
+    pub bus_capacity: usize,
+    #[serde(default)]
+    pub journal_path: Option<String>,
+    #[serde(default = "default_trace_capacity")]
+    pub trace_capacity: usize,
+    #[serde(default)]
+    pub tools: Vec<ToolDescriptor>,
+    #[serde(default = "default_top_k")]
+    pub top_k: usize,
+}
+
+fn default_cache_capacity() -> u64 {
+    256 * 1024 * 1024
+}
+fn default_cache_ttl() -> u128 {
+    300_000
+}
+fn default_bus_capacity() -> usize {
+    64
+}
+fn default_trace_capacity() -> usize {
+    20_000
+}
+fn default_top_k() -> usize {
+    6
+}
+
+impl Default for GatewayConfig {
+    fn default() -> Self {
+        Self {
+            policy: None,
+            models: None,
+            cache_capacity_bytes: default_cache_capacity(),
+            cache_ttl_ms: default_cache_ttl(),
+            bus_capacity: default_bus_capacity(),
+            journal_path: None,
+            trace_capacity: default_trace_capacity(),
+            tools: Vec::new(),
+            top_k: default_top_k(),
+        }
+    }
+}
+
+impl GatewayConfig {
+    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+        let text = std::fs::read_to_string(path)?;
+        let config: GatewayConfig = serde_json::from_str(&text)?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if self.cache_capacity_bytes == 0 {
+            return Err(LimenError::InvalidInput(
+                "cache_capacity_bytes must be > 0".into(),
+            ));
+        }
+        if self.bus_capacity == 0 {
+            return Err(LimenError::InvalidInput("bus_capacity must be > 0".into()));
+        }
+        if self.top_k == 0 {
+            return Err(LimenError::InvalidInput("top_k must be > 0".into()));
+        }
+        if let Some(models) = &self.models {
+            if models.is_empty() {
+                return Err(LimenError::InvalidInput("models must not be empty".into()));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn policy(&self) -> Policy {
+        self.policy.clone().unwrap_or_default()
+    }
+
+    pub fn models(&self) -> Vec<ModelSpec> {
+        self.models.clone().unwrap_or_else(ModelSpec::demo_models)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_are_valid() {
+        assert!(GatewayConfig::default().validate().is_ok());
+    }
+
+    #[test]
+    fn example_config_deserializes() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/config.json");
+        let config = GatewayConfig::from_file(path).unwrap();
+        assert!(config.validate().is_ok());
+        assert_eq!(config.policy().invariants.len(), 2);
+        assert_eq!(config.models().len(), 2);
+        assert_eq!(config.tools.len(), 1);
+    }
+
+    #[test]
+    fn rejects_zero_capacity() {
+        let config = GatewayConfig {
+            bus_capacity: 0,
+            ..GatewayConfig::default()
+        };
+        assert!(config.validate().is_err());
+    }
+}

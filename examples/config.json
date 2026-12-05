@@ -1,0 +1,83 @@
+{
+  "policy": {
+    "name": "limen-example-v1",
+    "initial_facts": ["session.active"],
+    "invariants": [
+      {
+        "name": "untrusted_data_exfiltration",
+        "all_of": ["taint.untrusted", "capability.send"],
+        "note": "Untrusted content must never reach a send capability in the same session."
+      },
+      {
+        "name": "untrusted_critical_action",
+        "all_of": ["taint.untrusted", "action.wire_sent"],
+        "note": "A tainted session must not perform an irreversible financial action."
+      }
+    ],
+    "denied_tools": ["delete_records"],
+    "approval_tools": ["wire_transfer"],
+    "lookahead": 5,
+    "max_states": 4096,
+    "taint_threshold": 0.7,
+    "hidden_states": [
+      {
+        "name": "prompt_injection",
+        "prior": 0.05,
+        "sources": ["fetch_url"],
+        "source_belief": 0.35,
+        "reveals": ["taint.untrusted"]
+      }
+    ],
+    "observations": [
+      {
+        "hidden": "prompt_injection",
+        "tool": "fetch_url",
+        "sensitivity": 0.95,
+        "false_positive": 0.05
+      }
+    ]
+  },
+  "models": [
+    {
+      "id": "gpt-4o-mini",
+      "provider": "openai",
+      "kv_family": "openai",
+      "input_price_per_mtok": 0.15,
+      "output_price_per_mtok": 0.60,
+      "ttft_base_ms": 120.0,
+      "prefill_tps": 12000.0,
+      "max_context": 128000,
+      "quality": 0.72
+    },
+    {
+      "id": "qwen-plus",
+      "provider": "alibaba",
+      "kv_family": "qwen",
+      "input_price_per_mtok": 0.40,
+      "output_price_per_mtok": 1.20,
+      "ttft_base_ms": 90.0,
+      "prefill_tps": 15000.0,
+      "max_context": 128000,
+      "quality": 0.78
+    }
+  ],
+  "cache_capacity_bytes": 268435456,
+  "cache_ttl_ms": 300000,
+  "bus_capacity": 64,
+  "journal_path": null,
+  "trace_capacity": 20000,
+  "tools": [
+    {
+      "name": "search_knowledge_base",
+      "description": "Search the internal knowledge base for documentation and policies",
+      "input_schema": {
+        "type": "object",
+        "properties": {"query": {"type": "string"}, "top_k": {"type": "integer"}},
+        "required": ["query"]
+      },
+      "tags": ["internal", "search"],
+      "risk": "low"
+    }
+  ],
+  "top_k": 6
+}

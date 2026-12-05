@@ -1,0 +1,13 @@
+[package]
+name = "limen-cache"
+description = "Joint KV cache and model routing decisions for agent traffic"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+limen-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

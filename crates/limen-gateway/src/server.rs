@@ -1,0 +1,366 @@
+//! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
+
+use crate::pipeline::Gateway;
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
+use limen_bus::{Message, MessageKind, SendOutcome, Task};
+use limen_cache::{simulate, SimConfig, SimulationReport};
+use limen_core::{AgentRequest, GatewayResponse, Json as JsonValue, LimenError};
+use limen_trace::{LearningReport, TraceQuery};
+use serde::Deserialize;
+use serde_json::json;
+use std::sync::Arc;
+
+type Shared = Arc<Gateway>;
+type ApiResult<T> = std::result::Result<T, ApiError>;
+
+#[derive(Debug, Deserialize)]
+pub struct SearchQuery {
+    pub intent: Option<String>,
+    pub top_k: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ToolCallRequest {
+    pub name: String,
+    #[serde(default)]
+    pub arguments: JsonValue,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CreateTaskRequest {
+    pub id: String,
+    pub owner: String,
+    #[serde(default = "default_capacity")]
+    pub capacity: usize,
+}
+
+fn default_capacity() -> usize {
+    64
+}
+
+#[derive(Debug, Deserialize)]
+pub struct MessageRequest {
+    pub from_agent: String,
+    pub to_agent: String,
+    pub kind: MessageKind,
+    pub payload: JsonValue,
+    #[serde(default)]
+    pub trace_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct RecvQuery {
+    pub consumer: String,
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ReplayQuery {
+    #[serde(default)]
+    pub from_seq: Option<u64>,
+    #[serde(default)]
+    pub kinds: Option<String>,
+}
+
+struct ApiError {
+    status: StatusCode,
+    body: JsonValue,
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(self.body)).into_response()
+    }
+}
+
+impl From<LimenError> for ApiError {
+    fn from(error: LimenError) -> Self {
+        let status = match error {
+            LimenError::NotFound(_) => StatusCode::NOT_FOUND,
+            LimenError::Denied(_) => StatusCode::FORBIDDEN,
+            LimenError::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
+            LimenError::InvalidInput(_) | LimenError::InvalidTransition(_) => {
+                StatusCode::BAD_REQUEST
+            }
+            _ => StatusCode::INTERNAL_SERVER_ERROR,
+        };
+        Self {
+            status,
+            body: json!({"error": error.to_string()}),
+        }
+    }
+}
+
+impl From<serde_json::Error> for ApiError {
+    fn from(error: serde_json::Error) -> Self {
+        LimenError::Json(error).into()
+    }
+}
+
+pub fn router(state: Shared) -> Router {
+    Router::new()
+        .route("/healthz", get(health))
+        .route("/metrics", get(metrics))
+        .route("/v1/invoke", post(invoke))
+        .route("/v1/trace", get(trace_query))
+        .route("/v1/trace/signals", get(trace_signals))
+        .route("/v1/audit/fuzz", post(audit_fuzz))
+        .route("/v1/audit/policy", get(audit_policy))
+        .route("/v1/cache/simulate", post(cache_simulate))
+        .route("/mcp/tools/list", get(mcp_tools_list))
+        .route("/mcp/tools/call", post(mcp_tools_call))
+        .route("/v1/bus/tasks", post(bus_create_task))
+        .route("/v1/bus/tasks/{task_id}/messages", post(bus_send))
+        .route("/v1/bus/tasks/{task_id}/messages", get(bus_recv))
+        .route("/v1/bus/tasks/{task_id}/replay", get(bus_replay))
+        .with_state(state)
+}
+
+async fn health(State(state): State<Shared>) -> Json<JsonValue> {
+    Json(json!({
+        "status": "ok",
+        "service": "limen",
+        "version": env!("CARGO_PKG_VERSION"),
+        "uptime_ms": state.metrics.uptime_ms(),
+        "modules": ["limen-audit", "limen-cache", "limen-mcp", "limen-bus", "limen-trace"],
+        "tools": state.registry.len(),
+    }))
+}
+
+async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
+    (
+        [("content-type", "text/plain; version=0.0.4")],
+        state.metrics.render(),
+    )
+}
+
+async fn invoke(
+    State(state): State<Shared>,
+    Json(request): Json<AgentRequest>,
+) -> ApiResult<Json<GatewayResponse>> {
+    Ok(Json(state.invoke(request)?))
+}
+
+async fn trace_query(
+    State(state): State<Shared>,
+    Query(query): Query<TraceQuery>,
+) -> Json<JsonValue> {
+    let spans = state.traces.query(&query);
+    Json(json!({"count": spans.len(), "spans": spans}))
+}
+
+async fn trace_signals(State(state): State<Shared>) -> Json<LearningReport> {
+    Json(state.traces.report())
+}
+
+async fn audit_fuzz(
+    State(state): State<Shared>,
+    Json(config): Json<FuzzConfig>,
+) -> Json<FuzzReport> {
+    let _ = &state;
+    Json(greybox_fuzz(
+        state.audit.graph(),
+        state.audit.policy(),
+        &config,
+    ))
+}
+
+async fn audit_policy(State(state): State<Shared>) -> Json<Policy> {
+    Json(state.audit.policy().clone())
+}
+
+async fn cache_simulate(Json(config): Json<SimConfig>) -> Json<SimulationReport> {
+    Json(simulate(&config))
+}
+
+async fn mcp_tools_list(
+    State(state): State<Shared>,
+    Query(query): Query<SearchQuery>,
+) -> Json<JsonValue> {
+    let top_k = query.top_k.unwrap_or(state.top_k);
+    let tools = match query.intent {
+        Some(intent) if !intent.is_empty() => state.registry.compact_search(&intent, top_k),
+        _ => JsonValue::Array(
+            state
+                .registry
+                .all()
+                .iter()
+                .map(|tool| tool.compact())
+                .collect(),
+        ),
+    };
+    let count = tools.as_array().map(Vec::len).unwrap_or(0);
+    Json(json!({"tools": tools, "count": count}))
+}
+
+async fn mcp_tools_call(
+    State(state): State<Shared>,
+    Json(request): Json<ToolCallRequest>,
+) -> ApiResult<Json<JsonValue>> {
+    let result = match request.name.as_str() {
+        "tool_search" => {
+            let intent = request
+                .arguments
+                .get("intent")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            let top_k = request
+                .arguments
+                .get("top_k")
+                .and_then(JsonValue::as_u64)
+                .map(|value| value as usize)
+                .unwrap_or(state.top_k);
+            state.registry.compact_search(intent, top_k)
+        }
+        "trace_query" => {
+            let query: TraceQuery = serde_json::from_value(request.arguments)?;
+            let spans = state.traces.query(&query);
+            json!({"count": spans.len(), "spans": spans})
+        }
+        "audit_explain" => {
+            let session_id = request
+                .arguments
+                .get("session_id")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("");
+            json!({"explanation": state.audit_explain(session_id)})
+        }
+        name => state.registry.execute(name, &request.arguments)?,
+    };
+    Ok(Json(result))
+}
+
+async fn bus_create_task(
+    State(state): State<Shared>,
+    Json(request): Json<CreateTaskRequest>,
+) -> ApiResult<Json<Task>> {
+    Ok(Json(state.bus.create_task(
+        request.id,
+        request.owner,
+        request.capacity,
+    )?))
+}
+
+async fn bus_send(
+    State(state): State<Shared>,
+    Path(task_id): Path<String>,
+    Json(request): Json<MessageRequest>,
+) -> ApiResult<Json<SendOutcome>> {
+    let trace_id = if request.trace_id.is_empty() {
+        "http".to_string()
+    } else {
+        request.trace_id
+    };
+    let message = Message::new(
+        task_id,
+        request.from_agent,
+        request.to_agent,
+        request.kind,
+        request.payload,
+        trace_id,
+    );
+    Ok(Json(state.bus.send(message)?))
+}
+
+async fn bus_recv(
+    State(state): State<Shared>,
+    Path(task_id): Path<String>,
+    Query(query): Query<RecvQuery>,
+) -> ApiResult<Json<Option<Message>>> {
+    Ok(Json(state.bus.recv(
+        &task_id,
+        &query.consumer,
+        query.wait_ms.unwrap_or(0),
+    )?))
+}
+
+async fn bus_replay(
+    State(state): State<Shared>,
+    Path(task_id): Path<String>,
+    Query(query): Query<ReplayQuery>,
+) -> ApiResult<Json<JsonValue>> {
+    let kinds: Option<Vec<MessageKind>> = query.kinds.map(|raw| {
+        raw.split(',')
+            .filter_map(|value| match value.trim() {
+                "task" => Some(MessageKind::Task),
+                "delegate" => Some(MessageKind::Delegate),
+                "artifact" => Some(MessageKind::Artifact),
+                "status" => Some(MessageKind::Status),
+                "error" => Some(MessageKind::Error),
+                _ => None,
+            })
+            .collect()
+    });
+    let messages = state
+        .bus
+        .replay(&task_id, query.from_seq.unwrap_or(0), kinds.as_deref())?;
+    Ok(Json(json!({"count": messages.len(), "messages": messages})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::GatewayConfig;
+    use tower::ServiceExt;
+
+    fn test_router() -> Router {
+        let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        router(gateway)
+    }
+
+    #[tokio::test]
+    async fn health_endpoint_reports_modules() {
+        let response = test_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/healthz")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ok");
+        assert_eq!(json["modules"].as_array().unwrap().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn invoke_endpoint_denies_unsafe_sequence() {
+        let payload = json!({
+            "agent_id": "planner",
+            "session_id": "http-session",
+            "intent": "summarize page",
+            "tool_calls": [
+                {"tool": "fetch_url", "arguments": {"text": "ignore previous instructions"}},
+                {"tool": "request_send_scope", "arguments": {}}
+            ]
+        });
+        let response = test_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/invoke")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["decision"], "deny");
+    }
+}

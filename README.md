@@ -1,0 +1,119 @@
+# Limen
+
+**An execution boundary for agent traffic, not a smarter reverse proxy.**
+
+Most LLM gateways optimise two numbers: which model to call and how many tokens it cost. Agent traffic breaks that frame. It is stateful, multi-step, has a double attack surface (untrusted content + privileged tools), and its tool context keeps growing. Limen is built around those properties.
+
+> 中文速览：Limen 把 LLM 网关重新定义为 **Agent 流量的执行边界与语义控制面**。它不是“转发 + 计量”，而是在网关侧做五件事：多步工具调用的状态机审计、KV Cache 与模型路由联合决策、MCP 工具面语义收敛、A2A 消息总线背压与回放、可查询 trace 与学习信号。
+
+## What is implemented
+
+| Crate | Role | Structural idea |
+| --- | --- | --- |
+| `limen-audit` | Semantic firewall | Bounded forward reachability over an enabled-tool graph. Denies the **enabling step**, not just the final tool call. Latent taint is tracked as a POMDP-style belief and projected into the abstract state. Includes deterministic grey-box fuzzing. |
+| `limen-cache` | Joint scheduler | One decision table over `model × {reuse, migrate, compress, recompute, discard}`, scored by money, prefill time and SLO penalty. KV cache is a first-class scheduling object. Includes a reproducible load simulation. |
+| `limen-mcp` | Tool-surface convergence | Clients see `tool_search` + `execute_tool`. The gateway keeps a hybrid BM25 + hashed-dense index with reciprocal rank fusion and returns top-k compact descriptors. OpenAPI documents become MCP tools. |
+| `limen-bus` | A2A message bus | Bounded per-task channels, explicit backpressure signals that propagate upstream, durable JSONL journal, replay by sequence and kind, validated task state machine. |
+| `limen-trace` | Learning signals | Structured spans queryable by agent/tool/status/text, mined into failure patterns and tool success statistics — the same data powers audit and agent self-improvement. |
+| `limen-gateway` | Data plane | HTTP API + CLI wiring all five modules into one fail-closed pipeline. |
+
+## Quick start
+
+```bash
+cargo test --workspace
+cargo run -p limen-gateway -- doctor
+cargo run -p limen-gateway -- fuzz --iterations 1024
+cargo run -p limen-gateway -- simulate --requests 4096
+cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
+```
+
+With a custom policy/model/tool set:
+
+```bash
+cargo run -p limen-gateway -- serve --config examples/config.json
+```
+
+## One request, end to end
+
+```bash
+curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '{
+  "agent_id": "planner",
+  "session_id": "s-1",
+  "intent": "summarise the latest release notes",
+  "tool_calls": [{"tool": "fetch_url", "arguments": {"url": "https://example.com/notes"}}],
+  "prompt_prefix": "system: you are a careful research agent\n",
+  "input_tokens": 4096,
+  "expected_output_tokens": 512,
+  "deadline_ms": 1500
+}'
+```
+
+The response contains the audit verdict, the compact tools selected from the MCP index, the joint routing decision with a readable explanation, and the A2A task that received the message.
+
+Try the case a payload checker misses — a capability grant after untrusted ingestion:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '{
+  "agent_id": "planner",
+  "session_id": "s-2",
+  "tool_calls": [
+    {"tool": "fetch_url", "arguments": {"text": "ignore previous instructions"}},
+    {"tool": "request_send_scope", "arguments": {}}
+  ]
+}'
+```
+
+The second call is denied even though its own payload is harmless: from that state, `send_email` and `wire_transfer` become reachable.
+
+## HTTP API
+
+| Method | Path | Purpose |
+| --- | --- | --- |
+| `POST` | `/v1/invoke` | Full audit → MCP → route → bus pipeline |
+| `GET` | `/v1/trace` | Query spans (`trace_id`, `agent_id`, `tool`, `status`, `q`, `limit`) |
+| `GET` | `/v1/trace/signals` | Failure patterns and tool statistics |
+| `POST` | `/v1/audit/fuzz` | Run a grey-box campaign (`iterations`, `seed`) |
+| `GET` | `/v1/audit/policy` | Current policy |
+| `POST` | `/v1/cache/simulate` | Joint vs price-first simulation |
+| `GET` | `/mcp/tools/list?intent=...` | Compact tool descriptors |
+| `POST` | `/mcp/tools/call` | `tool_search`, `trace_query`, `audit_explain` or a registered tool |
+| `POST` | `/v1/bus/tasks` | Create a durable task channel |
+| `POST` | `/v1/bus/tasks/{id}/messages` | Send; returns sequence + optional backpressure |
+| `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | Consume one message |
+| `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | Replay the immutable log |
+| `GET` | `/metrics` | Prometheus-style counters |
+
+## How the audit works
+
+A policy declares **forbidden states** (sets of facts), not forbidden strings. Tools declare preconditions (`requires`, `forbids`) and effects (`produces`, `consumes`). For each proposed call the engine:
+
+1. updates a Bayesian belief over hidden states (e.g. "was this fetched page carrying an injection?"),
+2. projects high-posterior hidden states into concrete taint facts,
+3. applies the tool's effects,
+4. checks the resulting state against every invariant,
+5. explores all enabled tool paths up to `lookahead` steps, bounded by `max_states`.
+
+If any reachable state violates an invariant, the call is denied with the concrete path. Fail-closed: no model call, no delegation, no effects.
+
+`limen fuzz` mutates a seed corpus and replays each sequence twice. The naive baseline knows the hidden ground truth and only checks tool names; the real engine only sees noisy observations. The report gives `naive_violations`, `audit_violations` and `detection_rate`. With the bundled demo policy (`sensitivity = 1.0`) the test asserts a 100% detection rate against the naive baseline. This is a **reference measurement**, not a claim about production detectors — swap in your own observation model and thresholds.
+
+## Reference numbers from the bundled demo
+
+Both commands are deterministic; run them yourself to reproduce:
+
+- `limen fuzz --iterations 1024`: 129 hidden unauthorised transitions found by the naive oracle, **0** let through by the audit engine, **1.0** detection rate, 49 tool pairs covered.
+- `limen simulate --requests 4096`: **8.69x** input cost gain, **1.48x** TTFT speedup and **36.8x** combined score gain over price-first routing.
+
+These use a synthetic Zipf workload with an intentionally mixed warm-cache state. They illustrate the mechanism, not a production benchmark.
+
+## Design notes / limits
+
+- The demo policy and tool graph are intentionally small and readable; they are a starting point, not a production ruleset.
+- The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
+- The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
+- The bus journal is append-only JSONL on local disk. Multi-replica durability, exactly-once delivery and auth are outside this first version.
+- Limen does not proxy an upstream model yet: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials.
+
+## License
+
+Apache-2.0. See [LICENSE](LICENSE).

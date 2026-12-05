@@ -1,0 +1,62 @@
+{
+  "openapi": "3.0.3",
+  "info": {
+    "title": "Example Orders API",
+    "version": "1.0.0"
+  },
+  "paths": {
+    "/v1/orders/{order_id}": {
+      "get": {
+        "summary": "Get an order by its identifier",
+        "tags": ["orders", "read"],
+        "parameters": [
+          {
+            "name": "order_id",
+            "in": "path",
+            "required": true,
+            "description": "The order identifier",
+            "schema": {"type": "string"}
+          }
+        ]
+      },
+      "post": {
+        "summary": "Update the status of an order",
+        "tags": ["orders", "write"],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {"$ref": "#/components/schemas/OrderUpdate"}
+            }
+          }
+        }
+      }
+    },
+    "/v1/orders": {
+      "get": {
+        "summary": "List recent orders for a customer",
+        "tags": ["orders", "read"],
+        "parameters": [
+          {
+            "name": "customer_id",
+            "in": "query",
+            "required": false,
+            "description": "Filter by customer",
+            "schema": {"type": "string"}
+          }
+        ]
+      }
+    }
+  },
+  "components": {
+    "schemas": {
+      "OrderUpdate": {
+        "type": "object",
+        "properties": {
+          "status": {"type": "string", "enum": ["paid", "shipped", "cancelled"]},
+          "note": {"type": "string"}
+        },
+        "required": ["status"]
+      }
+    }
+  }
+}
