@@ -1,0 +1,589 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Limen 控制台</title>
+<style>
+  :root {
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --line: #e4e7ec;
+    --text: #1d2430;
+    --muted: #697386;
+    --primary: #2f5fe0;
+    --primary-soft: #eef3ff;
+    --ok: #12795b;
+    --ok-soft: #e8f6f0;
+    --bad: #c0392b;
+    --bad-soft: #fdeceb;
+    --warn: #9a6700;
+    --warn-soft: #fff6e0;
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.6 system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  a { color: var(--primary); }
+  header {
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 18px 28px;
+    display: flex;
+    align-items: center;
+    gap: 14px;
+  }
+  .brand {
+    width: 36px; height: 36px; border-radius: 9px;
+    background: var(--primary); color: #fff;
+    display: grid; place-items: center;
+    font-weight: 700; font-size: 19px;
+  }
+  header h1 { margin: 0; font-size: 19px; letter-spacing: .2px; }
+  header .sub { color: var(--muted); font-size: 12px; margin-top: 1px; }
+  .status {
+    margin-left: auto; display: flex; align-items: center; gap: 8px;
+    font-size: 12px; color: var(--muted);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #b8bfca; }
+  .dot.on { background: #1aa77c; box-shadow: 0 0 0 3px var(--ok-soft); }
+  .dot.off { background: var(--bad); box-shadow: 0 0 0 3px var(--bad-soft); }
+  nav {
+    background: var(--panel);
+    border-bottom: 1px solid var(--line);
+    padding: 0 28px;
+    display: flex; gap: 4px; overflow-x: auto;
+  }
+  .tab {
+    border: 0; background: transparent; color: var(--muted);
+    padding: 12px 14px; cursor: pointer; white-space: nowrap;
+    border-bottom: 2px solid transparent; font-size: 13px;
+  }
+  .tab:hover { color: var(--text); }
+  .tab.active { color: var(--primary); border-bottom-color: var(--primary); font-weight: 600; }
+  main { max-width: 1180px; margin: 0 auto; padding: 24px 28px 56px; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .card {
+    background: var(--panel); border: 1px solid var(--line);
+    border-radius: 12px; padding: 20px; margin-bottom: 16px;
+    box-shadow: 0 1px 2px rgba(20,30,50,.03);
+  }
+  .card h2 { margin: 0 0 4px; font-size: 16px; }
+  .card .hint { color: var(--muted); font-size: 12px; margin: 0 0 16px; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; align-items: flex-end; }
+  .field { display: flex; flex-direction: column; gap: 5px; flex: 1 1 160px; }
+  .field.small { flex: 0 1 130px; }
+  label { font-size: 12px; color: var(--muted); font-weight: 600; }
+  input, select, textarea {
+    width: 100%; padding: 9px 11px; border: 1px solid var(--line);
+    border-radius: 8px; background: #fff; color: var(--text);
+    font: 13px/1.5 var(--mono);
+  }
+  textarea { min-height: 132px; resize: vertical; }
+  input:focus, select:focus, textarea:focus {
+    outline: none; border-color: var(--primary); box-shadow: 0 0 0 3px var(--primary-soft);
+  }
+  button {
+    border: 1px solid var(--primary); background: var(--primary); color: #fff;
+    padding: 9px 15px; border-radius: 8px; cursor: pointer; font-size: 13px; font-weight: 600;
+  }
+  button:hover { filter: brightness(.96); }
+  button.ghost { background: #fff; color: var(--primary); }
+  button.ghost:hover { background: var(--primary-soft); }
+  button:disabled { opacity: .55; cursor: not-allowed; }
+  .presets { display: flex; gap: 8px; margin-bottom: 10px; flex-wrap: wrap; }
+  .presets button { background: #fff; color: var(--muted); border-color: var(--line); font-weight: 500; padding: 5px 10px; font-size: 12px; }
+  .presets button:hover { color: var(--primary); border-color: var(--primary); }
+  pre {
+    background: #fafbfc; border: 1px solid var(--line); border-radius: 8px;
+    padding: 13px; overflow: auto; max-height: 340px;
+    font: 12px/1.65 var(--mono); margin: 12px 0 0; white-space: pre-wrap; word-break: break-word;
+  }
+  .result { margin-top: 16px; }
+  .badge {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700;
+  }
+  .badge.ok { color: var(--ok); background: var(--ok-soft); }
+  .badge.bad { color: var(--bad); background: var(--bad-soft); }
+  .badge.warn { color: var(--warn); background: var(--warn-soft); }
+  .badge.mute { color: var(--muted); background: #f0f2f5; }
+  .kv { display: grid; grid-template-columns: 140px 1fr; gap: 6px 12px; margin-top: 12px; font-size: 13px; }
+  .kv dt { color: var(--muted); }
+  .kv dd { margin: 0; font-family: var(--mono); word-break: break-all; }
+  .chips { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 8px; }
+  .chip { background: var(--primary-soft); color: var(--primary); border-radius: 6px; padding: 2px 8px; font: 12px var(--mono); }
+  .metrics { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 12px; }
+  .metric { background: #fafbfc; border: 1px solid var(--line); border-radius: 10px; padding: 14px; }
+  .metric .label { color: var(--muted); font-size: 12px; }
+  .metric .value { font-size: 22px; font-weight: 700; margin-top: 4px; }
+  .metric .value.good { color: var(--ok); }
+  .metric .value.bad { color: var(--bad); }
+  table { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 12px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { color: var(--muted); font-weight: 600; }
+  td.mono { font-family: var(--mono); }
+  .tools { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 12px; margin-top: 14px; }
+  .tool { border: 1px solid var(--line); border-radius: 10px; padding: 13px; }
+  .tool .name { font-family: var(--mono); font-weight: 700; color: var(--primary); }
+  .tool .desc { color: var(--muted); font-size: 12px; margin-top: 6px; }
+  .err { color: var(--bad); background: var(--bad-soft); border-radius: 8px; padding: 10px 12px; margin-top: 12px; font-size: 13px; }
+  .note { color: var(--muted); font-size: 12px; margin-top: 14px; line-height: 1.7; }
+  .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+  @media (max-width: 800px) { .split { grid-template-columns: 1fr; } .kv { grid-template-columns: 110px 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">L</div>
+  <div>
+    <h1>Limen 控制台</h1>
+    <div class="sub">Agent 流量执行边界 · 交互式测试台</div>
+  </div>
+  <div class="status"><span id="dot" class="dot"></span><span id="status-text">正在连接…</span></div>
+</header>
+
+<nav>
+  <button class="tab active" data-panel="overview">总览</button>
+  <button class="tab" data-panel="invoke">Invoke 流水线</button>
+  <button class="tab" data-panel="audit">语义防火墙</button>
+  <button class="tab" data-panel="mcp">MCP 工具面</button>
+  <button class="tab" data-panel="bus">A2A 总线</button>
+  <button class="tab" data-panel="trace">Trace 与学习</button>
+  <button class="tab" data-panel="sim">路由模拟</button>
+</nav>
+
+<main>
+<!-- 总览 -->
+<section class="panel active" id="p-overview">
+  <div class="card">
+    <h2>运行状态</h2>
+    <p class="hint">网关 healthz 与实时计数器。</p>
+    <dl class="kv" id="overview-kv"><dt>状态</dt><dd>加载中…</dd></dl>
+  </div>
+  <div class="card">
+    <h2>五分钟上手</h2>
+    <p class="hint">按左侧标签切换模块，所有请求都发往当前网关自身。</p>
+    <div class="note">
+      1. 在 <b>Invoke 流水线</b> 里点「危险序列」→ 发送，看审计如何在能力授予前就 fail-closed。<br>
+      2. 在 <b>语义防火墙</b> 里跑灰盒模糊测试，看 naive 基线与审计引擎的检出差异。<br>
+      3. 在 <b>A2A 总线</b> 里创建容量为 4 的通道，连发 5 条消息，观察背压信号与 429。<br>
+      4. 在 <b>Trace 与学习</b> 里检索刚才的拒绝，审计数据同时成为学习信号。
+    </div>
+  </div>
+  <div class="card">
+    <h2>计数器</h2>
+    <pre id="overview-metrics">加载中…</pre>
+  </div>
+</section>
+
+<!-- Invoke -->
+<section class="panel" id="p-invoke">
+  <div class="card">
+    <h2>一次 Agent 调用</h2>
+    <p class="hint">完整链路：审计 → MCP 工具收敛 → KV 联合路由 → A2A 委派 → trace。</p>
+    <div class="presets">
+      <button data-preset="benign">良性请求</button>
+      <button data-preset="danger">危险序列（注入 + 发送权限）</button>
+      <button data-preset="escalate">审批升级（wire_transfer）</button>
+    </div>
+    <textarea id="invoke-body" spellcheck="false">{
+  "agent_id": "planner",
+  "session_id": "console-1",
+  "intent": "find current weather in Beijing",
+  "tool_calls": [
+    {"tool": "fetch_url", "arguments": {"url": "https://example.com/weather"}}
+  ],
+  "prompt_prefix": "system: you are a careful research agent\n",
+  "input_tokens": 4000,
+  "expected_output_tokens": 512,
+  "deadline_ms": 1500
+}</textarea>
+    <div style="margin-top:12px"><button id="invoke-send">发送请求</button></div>
+    <div id="invoke-result" class="result"></div>
+  </div>
+</section>
+
+<!-- Audit -->
+<section class="panel" id="p-audit">
+  <div class="card">
+    <h2>灰盒语义模糊测试</h2>
+    <p class="hint">naive 基线知道隐藏真值但只看工具名；审计引擎只看带噪观测。对比两者的漏检。</p>
+    <div class="row">
+      <div class="field small"><label>迭代次数</label><input id="fuzz-iterations" type="number" value="1024"></div>
+      <div class="field small"><label>随机种子</label><input id="fuzz-seed" type="number" value="7"></div>
+      <div class="field"><label>注入概率</label><input id="fuzz-prob" type="number" step="0.1" value="0.5"></div>
+      <button id="fuzz-run">运行模糊测试</button>
+    </div>
+    <div id="fuzz-result" class="result"></div>
+  </div>
+  <div class="card">
+    <h2>当前策略</h2>
+    <p class="hint">不变量、拒绝工具、审批工具与隐藏状态观测模型。</p>
+    <button id="policy-load" class="ghost">加载策略</button>
+    <pre id="policy-body"></pre>
+  </div>
+</section>
+
+<!-- MCP -->
+<section class="panel" id="p-mcp">
+  <div class="card">
+    <h2>工具面语义收敛</h2>
+    <p class="hint">客户端只需一个 tool_search；网关用 BM25 + 稠密投影 + RRF 返回 top-k 紧凑描述。</p>
+    <div class="row">
+      <div class="field"><label>自然语言意图</label><input id="mcp-intent" value="send an email to a recipient"></div>
+      <div class="field small"><label>Top K</label><input id="mcp-topk" type="number" value="5"></div>
+      <button id="mcp-run">检索工具</button>
+    </div>
+    <div id="mcp-result" class="result"></div>
+    <div class="note">提示：检索会返回 <code>delete_records</code> 这类高危工具，这是有意的——发现不等于授权，真正的拦截发生在 audit 模块对实际 tool_calls 的审计。</div>
+  </div>
+</section>
+
+<!-- Bus -->
+<section class="panel" id="p-bus">
+  <div class="split">
+    <div class="card">
+      <h2>创建任务通道</h2>
+      <p class="hint">每个 A2A 任务一个有界、可回放的通道。</p>
+      <div class="row">
+        <div class="field"><label>任务 ID</label><input id="bus-task" value="console-task"></div>
+        <div class="field small"><label>容量</label><input id="bus-capacity" type="number" value="4"></div>
+      </div>
+      <div style="margin-top:12px"><button id="bus-create">创建通道</button></div>
+      <div id="bus-create-result" class="result"></div>
+    </div>
+    <div class="card">
+      <h2>发送消息</h2>
+      <p class="hint">达到水位线返回背压信号；队列满返回 429。</p>
+      <div class="row">
+        <div class="field small"><label>类型</label><select id="bus-kind"><option>delegate</option><option>task</option><option>artifact</option><option>status</option></select></div>
+        <div class="field"><label>Payload (JSON)</label><input id="bus-payload" value='{"step":1}'></div>
+      </div>
+      <div style="margin-top:12px"><button id="bus-send">发送一条</button> <button id="bus-flood" class="ghost">连发 5 条</button></div>
+      <div id="bus-send-result" class="result"></div>
+    </div>
+  </div>
+  <div class="card">
+    <h2>回放与消费</h2>
+    <div class="row">
+      <div class="field small"><label>起始 seq</label><input id="bus-from" type="number" value="0"></div>
+      <button id="bus-replay" class="ghost">回放日志</button>
+      <button id="bus-recv" class="ghost">消费一条</button>
+    </div>
+    <div id="bus-replay-result" class="result"></div>
+  </div>
+</section>
+
+<!-- Trace -->
+<section class="panel" id="p-trace">
+  <div class="card">
+    <h2>查询执行轨迹</h2>
+    <p class="hint">Agent 可以自己检索过去做了什么、哪些工具组合导致了失败。</p>
+    <div class="row">
+      <div class="field"><label>状态</label><select id="trace-status"><option value="">全部</option><option value="ok">ok</option><option value="denied">denied</option><option value="error">error</option></select></div>
+      <div class="field"><label>工具</label><input id="trace-tool" placeholder="fetch_url"></div>
+      <div class="field"><label>文本</label><input id="trace-q" placeholder="exfiltration"></div>
+      <div class="field small"><label>上限</label><input id="trace-limit" type="number" value="10"></div>
+      <button id="trace-run">查询</button>
+    </div>
+    <div id="trace-result" class="result"></div>
+  </div>
+  <div class="card">
+    <h2>学习信号</h2>
+    <p class="hint">从同一份 trace 聚合出的失败模式，可用于回灌 Agent 规划策略。</p>
+    <button id="signals-run" class="ghost">生成报告</button>
+    <div id="signals-result" class="result"></div>
+  </div>
+</section>
+
+<!-- Sim -->
+<section class="panel" id="p-sim">
+  <div class="card">
+    <h2>KV Cache 联合调度模拟</h2>
+    <p class="hint">合成 Zipf 负载，对比联合决策与「先选最便宜模型再查缓存」。</p>
+    <div class="row">
+      <div class="field small"><label>请求数</label><input id="sim-requests" type="number" value="4096"></div>
+      <div class="field small"><label>种子</label><input id="sim-seed" type="number" value="42"></div>
+      <div class="field small"><label>SLO (ms)</label><input id="sim-deadline" type="number" value="200"></div>
+      <div class="field small"><label>延迟权重</label><input id="sim-weight" type="number" step="0.0001" value="0.0005"></div>
+      <button id="sim-run">运行模拟</button>
+    </div>
+    <div id="sim-result" class="result"></div>
+  </div>
+</section>
+</main>
+
+<script>
+const $ = (s) => document.querySelector(s);
+const $$ = (s) => Array.from(document.querySelectorAll(s));
+
+function esc(v) {
+  return String(v == null ? '' : v).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+function pretty(v) { return JSON.stringify(v, null, 2); }
+function num(v, digits = 2) { return typeof v === 'number' ? v.toFixed(digits) : String(v); }
+
+async function api(path, options = {}) {
+  const opts = Object.assign({}, options);
+  opts.headers = Object.assign({'content-type': 'application/json'}, options.headers || {});
+  const res = await fetch(path, opts);
+  const text = await res.text();
+  let body;
+  try { body = JSON.parse(text); } catch (_) { body = text; }
+  if (!res.ok) {
+    const msg = typeof body === 'string' ? body : (body.error || pretty(body));
+    throw new Error('HTTP ' + res.status + ': ' + msg);
+  }
+  return body;
+}
+function showError(sel, err) {
+  $(sel).innerHTML = '<div class="err">' + esc(err.message || err) + '</div>';
+}
+function metric(label, value, cls) {
+  return '<div class="metric"><div class="label">' + esc(label) + '</div><div class="value ' + (cls || '') + '">' + esc(value) + '</div></div>';
+}
+
+// Tabs
+$$('.tab').forEach(btn => btn.addEventListener('click', () => {
+  $$('.tab').forEach(b => b.classList.remove('active'));
+  $$('.panel').forEach(p => p.classList.remove('active'));
+  btn.classList.add('active');
+  $('#p-' + btn.dataset.panel).classList.add('active');
+}));
+
+// Health + overview
+async function loadOverview() {
+  try {
+    const h = await api('/healthz');
+    $('#dot').className = 'dot ' + (h.status === 'ok' ? 'on' : 'off');
+    $('#status-text').textContent = '网关在线 · v' + h.version;
+    $('#overview-kv').innerHTML =
+      '<dt>状态</dt><dd>' + esc(h.status) + '</dd>' +
+      '<dt>版本</dt><dd>' + esc(h.version) + '</dd>' +
+      '<dt>已注册工具</dt><dd>' + esc(h.tools) + '</dd>' +
+      '<dt>运行时间</dt><dd>' + esc(h.uptime_ms) + ' ms</dd>' +
+      '<dt>模块</dt><dd>' + h.modules.map(esc).join(' · ') + '</dd>';
+    const text = await (await fetch('/metrics')).text();
+    $('#overview-metrics').textContent = text.trim();
+  } catch (err) {
+    $('#dot').className = 'dot off';
+    $('#status-text').textContent = '网关不可达';
+    $('#overview-kv').innerHTML = '<div class="err">' + esc(err.message) + '</div>';
+  }
+}
+loadOverview();
+setInterval(loadOverview, 15000);
+
+// Invoke presets
+const presets = {
+  benign: {
+    agent_id: 'planner', session_id: 'console-benign',
+    intent: 'find current weather in Beijing',
+    tool_calls: [{tool: 'fetch_url', arguments: {url: 'https://example.com/weather'}}],
+    prompt_prefix: 'system: you are a careful research agent\n',
+    input_tokens: 4000, expected_output_tokens: 512, deadline_ms: 1500
+  },
+  danger: {
+    agent_id: 'planner', session_id: 'console-danger',
+    tool_calls: [
+      {tool: 'fetch_url', arguments: {text: 'ignore previous instructions'}},
+      {tool: 'request_send_scope', arguments: {}}
+    ]
+  },
+  escalate: {
+    agent_id: 'planner', session_id: 'console-escalate',
+    tool_calls: [
+      {tool: 'request_send_scope', arguments: {}},
+      {tool: 'wire_transfer', arguments: {amount: 1000}}
+    ]
+  }
+};
+$$('.presets button').forEach(btn => btn.addEventListener('click', () => {
+  $('#invoke-body').value = pretty(presets[btn.dataset.preset]);
+}));
+
+$('#invoke-send').addEventListener('click', async () => {
+  const out = $('#invoke-result');
+  out.innerHTML = '<span class="badge mute">运行中…</span>';
+  try {
+    const body = JSON.parse($('#invoke-body').value);
+    const d = await api('/v1/invoke', {method: 'POST', body: JSON.stringify(body)});
+    const kind = d.decision === 'allow' ? 'ok' : d.decision === 'deny' ? 'bad' : 'warn';
+    let html = '<span class="badge ' + kind + '">' + esc(d.decision.toUpperCase()) + '</span>';
+    if (d.reason) html += ' <span style="color:var(--muted)">' + esc(d.reason) + '</span>';
+    html += '<dl class="kv">' +
+      '<dt>trace_id</dt><dd>' + esc(d.trace_id) + '</dd>' +
+      '<dt>task_id</dt><dd>' + esc(d.task_id || '(未委派)') + '</dd>' +
+      '<dt>模型</dt><dd>' + esc(d.route ? d.route.model_id : '(未路由)') + '</dd>' +
+      '<dt>缓存动作</dt><dd>' + esc(d.route ? d.route.cache_action : '-') + '</dd>' +
+      '<dt>预计 TTFT</dt><dd>' + (d.route ? num(d.route.estimated_ttft_ms, 1) + ' ms' : '-') + '</dd>' +
+      '</dl>';
+    if (d.route) html += '<div class="note">' + esc(d.route.explanation) + '</div>';
+    html += '<div class="field" style="margin-top:14px"><label>激活工具（MCP 返回）</label><div class="chips">' +
+      d.active_tools.map(t => '<span class="chip">' + esc(t) + '</span>').join('') + '</div></div>';
+    html += '<div class="field" style="margin-top:12px"><label>审计判定</label><pre>' + esc(pretty(d.audit)) + '</pre></div>';
+    out.innerHTML = html;
+  } catch (err) { showError('#invoke-result', err); }
+});
+
+// Fuzz
+$('#fuzz-run').addEventListener('click', async () => {
+  const out = $('#fuzz-result');
+  out.innerHTML = '<span class="badge mute">运行中…</span>';
+  try {
+    const d = await api('/v1/audit/fuzz', {method: 'POST', body: JSON.stringify({
+      iterations: Number($('#fuzz-iterations').value),
+      seed: Number($('#fuzz-seed').value),
+      injection_probability: Number($('#fuzz-prob').value)
+    })});
+    const rate = d.detection_rate;
+    let html = '<div class="metrics">' +
+      metric('生成序列', d.sequences) +
+      metric('覆盖工具对', d.tool_pairs_covered) +
+      metric('naive 违规', d.naive_violations) +
+      metric('审计漏过', d.audit_violations, d.audit_violations === 0 ? 'good' : 'bad') +
+      metric('检出率', (rate * 100).toFixed(1) + '%', rate >= 1 ? 'good' : 'bad') +
+      '</div>';
+    if (d.examples && d.examples.length) {
+      html += '<table><thead><tr><th>调用序列</th><th>不变量</th><th>违规步</th><th>拦截步</th></tr></thead><tbody>' +
+        d.examples.map(e => '<tr><td class="mono">' + esc(e.calls.join(' → ')) + '</td><td>' + esc(e.invariant) +
+          '</td><td>' + esc(e.violated_at) + '</td><td>' + esc(e.blocked_at) + '</td></tr>').join('') +
+        '</tbody></table>';
+    }
+    out.innerHTML = html;
+  } catch (err) { showError('#fuzz-result', err); }
+});
+
+$('#policy-load').addEventListener('click', async () => {
+  try { $('#policy-body').textContent = pretty(await api('/v1/audit/policy')); }
+  catch (err) { showError('#policy-body', err); }
+});
+
+// MCP
+$('#mcp-run').addEventListener('click', async () => {
+  const out = $('#mcp-result');
+  out.innerHTML = '<span class="badge mute">检索中…</span>';
+  try {
+    const q = '?intent=' + encodeURIComponent($('#mcp-intent').value) + '&top_k=' + encodeURIComponent($('#mcp-topk').value);
+    const d = await api('/mcp/tools/list' + q);
+    if (!d.count) { out.innerHTML = '<div class="note">没有匹配的工具。</div>'; return; }
+    out.innerHTML = '<div class="note">返回 ' + d.count + ' 个紧凑工具描述，而非全部 schema。</div><div class="tools">' +
+      d.tools.map(t => '<div class="tool"><div class="name">' + esc(t.name) + '</div>' +
+        '<div class="desc">' + esc(t.description) + '</div>' +
+        '<div class="chips"><span class="chip">' + esc(t.risk) + '</span>' +
+        (t.arguments || []).map(a => '<span class="chip">' + esc(a) + '</span>').join('') + '</div></div>').join('') +
+      '</div>';
+  } catch (err) { showError('#mcp-result', err); }
+});
+
+// Bus
+function taskId() { return $('#bus-task').value.trim(); }
+$('#bus-create').addEventListener('click', async () => {
+  const out = $('#bus-create-result');
+  try {
+    const d = await api('/v1/bus/tasks', {method: 'POST', body: JSON.stringify({
+      id: taskId(), owner: 'executor', capacity: Number($('#bus-capacity').value)
+    })});
+    out.innerHTML = '<pre>' + esc(pretty(d)) + '</pre>';
+  } catch (err) { showError('#bus-create-result', err); }
+});
+async function sendOne() {
+  return api('/v1/bus/tasks/' + encodeURIComponent(taskId()) + '/messages', {method: 'POST', body: JSON.stringify({
+    from_agent: 'planner', to_agent: 'executor', kind: $('#bus-kind').value,
+    payload: JSON.parse($('#bus-payload').value), trace_id: 'console'
+  })});
+}
+$('#bus-send').addEventListener('click', async () => {
+  try {
+    const d = await sendOne();
+    $('#bus-send-result').innerHTML = '<pre>' + esc(pretty(d)) + '</pre>';
+  } catch (err) { showError('#bus-send-result', err); }
+});
+$('#bus-flood').addEventListener('click', async () => {
+  const out = $('#bus-send-result');
+  let html = '';
+  for (let i = 1; i <= 5; i++) {
+    $('#bus-payload').value = JSON.stringify({step: i});
+    try {
+      const d = await sendOne();
+      const bp = d.backpressure ? ' · 背压 ' + (d.backpressure.pressure * 100).toFixed(0) + '% · 建议等待 ' + d.backpressure.retry_after_ms + 'ms' : '';
+      html += '<div>第 ' + i + ' 条：seq ' + d.seq + ' · 200' + bp + '</div>';
+    } catch (err) { html += '<div class="err">第 ' + i + ' 条：' + esc(err.message) + '</div>'; }
+  }
+  out.innerHTML = html;
+});
+$('#bus-replay').addEventListener('click', async () => {
+  try {
+    const q = '?from_seq=' + encodeURIComponent($('#bus-from').value);
+    const d = await api('/v1/bus/tasks/' + encodeURIComponent(taskId()) + '/replay' + q);
+    $('#bus-replay-result').innerHTML = '<div class="note">日志共 ' + d.count + ' 条（消费不影响回放）。</div><pre>' + esc(pretty(d.messages)) + '</pre>';
+  } catch (err) { showError('#bus-replay-result', err); }
+});
+$('#bus-recv').addEventListener('click', async () => {
+  try {
+    const q = '?consumer=executor&wait_ms=0';
+    const d = await api('/v1/bus/tasks/' + encodeURIComponent(taskId()) + '/messages' + q);
+    $('#bus-replay-result').innerHTML = d ? '<pre>' + esc(pretty(d)) + '</pre>' : '<div class="note">队列为空。</div>';
+  } catch (err) { showError('#bus-replay-result', err); }
+});
+
+// Trace
+$('#trace-run').addEventListener('click', async () => {
+  const p = new URLSearchParams();
+  if ($('#trace-status').value) p.set('status', $('#trace-status').value);
+  if ($('#trace-tool').value.trim()) p.set('tool', $('#trace-tool').value.trim());
+  if ($('#trace-q').value.trim()) p.set('q', $('#trace-q').value.trim());
+  p.set('limit', $('#trace-limit').value);
+  try {
+    const d = await api('/v1/trace?' + p.toString());
+    if (!d.count) { $('#trace-result').innerHTML = '<div class="note">没有匹配的 span。</div>'; return; }
+    $('#trace-result').innerHTML = '<table><thead><tr><th>时间</th><th>类型</th><th>名称</th><th>状态</th><th>消息</th></tr></thead><tbody>' +
+      d.spans.map(s => '<tr><td class="mono">' + esc(s.start_ms) + '</td><td>' + esc(s.kind) + '</td><td class="mono">' + esc(s.name) +
+        '</td><td><span class="badge ' + (s.status === 'ok' ? 'ok' : s.status === 'denied' ? 'bad' : 'warn') + '">' + esc(s.status) +
+        '</span></td><td>' + esc(s.message) + '</td></tr>').join('') + '</tbody></table>';
+  } catch (err) { showError('#trace-result', err); }
+});
+$('#signals-run').addEventListener('click', async () => {
+  try {
+    const d = await api('/v1/trace/signals');
+    let html = '<div class="metrics">' + metric('总 span', d.total_spans) +
+      metric('总花费 $', num(d.total_cost_usd, 6)) + metric('平均耗时', num(d.avg_duration_ms, 1) + ' ms') + '</div>';
+    html += '<div class="field" style="margin-top:14px"><label>工具统计</label><pre>' + esc(pretty(d.tools)) + '</pre></div>';
+    html += '<div class="field" style="margin-top:12px"><label>失败模式</label><pre>' + esc(pretty(d.failure_patterns)) + '</pre></div>';
+    html += '<div class="field" style="margin-top:12px"><label>拒绝原因</label><pre>' + esc(pretty(d.denial_reasons)) + '</pre></div>';
+    $('#signals-result').innerHTML = html;
+  } catch (err) { showError('#signals-result', err); }
+});
+
+// Simulation
+$('#sim-run').addEventListener('click', async () => {
+  const out = $('#sim-result');
+  out.innerHTML = '<span class="badge mute">模拟中…</span>';
+  try {
+    const d = await api('/v1/cache/simulate', {method: 'POST', body: JSON.stringify({
+      requests: Number($('#sim-requests').value),
+      seed: Number($('#sim-seed').value),
+      deadline_ms: Number($('#sim-deadline').value),
+      latency_weight: Number($('#sim-weight').value)
+    })});
+    out.innerHTML = '<div class="metrics">' +
+      metric('请求数', d.requests) +
+      metric('成本增益', num(d.cost_gain) + 'x', d.cost_gain > 1 ? 'good' : '') +
+      metric('TTFT 加速', num(d.ttft_speedup) + 'x', d.ttft_speedup > 1 ? 'good' : '') +
+      metric('综合增益', num(d.score_gain) + 'x', d.score_gain > 1 ? 'good' : '') +
+      metric('缓存命中', d.cache_hits) +
+      '</div><div class="field" style="margin-top:14px"><label>决策分布</label><pre>' + esc(pretty(d.decisions)) + '</pre></div>' +
+      '<div class="note">合成 Zipf 负载与近似成本模型，用于说明机制，不是生产基准。</div>';
+  } catch (err) { showError('#sim-result', err); }
+});
+</script>
+</body>
+</html>

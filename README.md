@@ -27,6 +27,8 @@ cargo run -p limen-gateway -- simulate --requests 4096
 cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
 ```
 
+Then open **http://127.0.0.1:8080/** for the built-in interactive test console. It is a single self-contained HTML page served by the gateway with no external assets, and it exercises the same HTTP endpoints as any client: invoke (allow / deny / escalation presets), semantic fuzzing, MCP tool search, A2A bus backpressure and replay, trace queries, learning signals and cache simulation.
+
 With a custom policy/model/tool set:
 
 ```bash

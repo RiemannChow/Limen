@@ -3,7 +3,7 @@
 use crate::pipeline::Gateway;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::{IntoResponse, Response};
+use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
@@ -105,6 +105,8 @@ impl From<serde_json::Error> for ApiError {
 
 pub fn router(state: Shared) -> Router {
     Router::new()
+        .route("/", get(console))
+        .route("/console", get(console))
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/invoke", post(invoke))
@@ -120,6 +122,10 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/bus/tasks/{task_id}/messages", get(bus_recv))
         .route("/v1/bus/tasks/{task_id}/replay", get(bus_replay))
         .with_state(state)
+}
+
+async fn console() -> Html<&'static str> {
+    Html(crate::console::HTML)
 }
 
 async fn health(State(state): State<Shared>) -> Json<JsonValue> {
@@ -312,6 +318,26 @@ mod tests {
     fn test_router() -> Router {
         let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
         router(gateway)
+    }
+
+    #[tokio::test]
+    async fn console_is_served_at_root() {
+        let response = test_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let html = String::from_utf8(body.to_vec()).unwrap();
+        assert!(html.contains("Limen 控制台"));
+        assert!(html.contains("/v1/invoke"));
     }
 
     #[tokio::test]
