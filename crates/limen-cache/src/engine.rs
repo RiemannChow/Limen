@@ -178,9 +178,10 @@ impl Router {
                 .then(a.action.as_str().cmp(b.action.as_str()))
         });
         let winner = candidates.first().cloned().expect("candidates not empty");
-        self.apply_cache_side_effect(&winner, request, now)?;
-
+        // Compare against the cache state *before* this decision warms it,
+        // otherwise the baseline would borrow the winner's side effect.
         let baseline = self.baseline_candidate(request);
+        self.apply_cache_side_effect(&winner, request, now)?;
         let cost_saving = if baseline.input_cost > 0.0 {
             (baseline.input_cost - winner.input_cost) / baseline.input_cost * 100.0
         } else {
