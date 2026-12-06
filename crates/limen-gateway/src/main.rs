@@ -5,6 +5,7 @@ mod console;
 mod metrics;
 mod pipeline;
 mod server;
+mod upstream;
 
 use clap::{Parser, Subcommand};
 use config::GatewayConfig;
