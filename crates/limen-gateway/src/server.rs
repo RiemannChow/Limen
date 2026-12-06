@@ -6,6 +6,7 @@ use crate::feedback::FeedbackOutcome;
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
+use crate::upstream::ChatMessage;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
@@ -14,7 +15,9 @@ use axum::{Json, Router};
 use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
 use limen_bus::{Message, MessageKind, SendOutcome, Task};
 use limen_cache::{simulate, SimConfig, SimulationReport};
-use limen_core::{now_ms, AgentRequest, GatewayResponse, Json as JsonValue, LimenError};
+use limen_core::{
+    now_ms, short_hash, AgentRequest, GatewayResponse, Json as JsonValue, LimenError,
+};
 use limen_trace::{LearningReport, Span, SpanKind, TraceQuery};
 use serde::Deserialize;
 use serde_json::json;
@@ -40,6 +43,21 @@ pub struct ToolCallRequest {
 pub struct FeedbackRequest {
     #[serde(default)]
     pub apply: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ChatCompletionRequest {
+    #[serde(default = "default_chat_model")]
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+}
+
+fn default_chat_model() -> String {
+    "gpt-4o-mini".to_string()
 }
 
 #[derive(Debug, Deserialize)]
@@ -124,6 +142,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/invoke", post(invoke))
+        .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/stream/events", post(stream_events))
         .route("/v1/trace", get(trace_query))
         .route("/v1/trace/signals", get(trace_signals))
@@ -180,6 +199,81 @@ async fn invoke(
     Json(request): Json<AgentRequest>,
 ) -> ApiResult<Json<GatewayResponse>> {
     Ok(Json(state.invoke(request)?))
+}
+
+async fn chat_completions(
+    State(state): State<Shared>,
+    Json(request): Json<ChatCompletionRequest>,
+) -> ApiResult<Json<JsonValue>> {
+    let system_prefix = request
+        .messages
+        .iter()
+        .filter(|message| message.role == "system")
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    let intent = request
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+        .unwrap_or_default();
+    let raw_text = request
+        .messages
+        .iter()
+        .map(|message| message.content.as_str())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let input_tokens = raw_text.len().div_ceil(4) as u64;
+    let session_id = format!("chat-{}", short_hash(&raw_text));
+    let agent_request = AgentRequest {
+        agent_id: "openai-client".into(),
+        session_id: session_id.clone(),
+        intent: intent.clone(),
+        tool_calls: Vec::new(),
+        prompt_prefix: system_prefix,
+        input_tokens,
+        expected_output_tokens: request.max_tokens.unwrap_or(512),
+        deadline_ms: 4_000,
+        labels: std::collections::BTreeMap::new(),
+    };
+    let response = state.invoke(agent_request)?;
+    let upstream = response.upstream.as_ref();
+    let content = upstream
+        .and_then(|value| value.get("content"))
+        .and_then(JsonValue::as_str)
+        .filter(|text| !text.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("decision={} reason={}", response.decision, response.reason));
+    let usage = upstream
+        .and_then(|value| value.get("usage"))
+        .cloned()
+        .unwrap_or_else(|| {
+            let completion = content.len().div_ceil(4) as u64;
+            json!({
+                "prompt_tokens": input_tokens,
+                "completion_tokens": completion,
+                "total_tokens": input_tokens + completion
+            })
+        });
+    Ok(Json(json!({
+        "id": format!("chatcmpl-{}", short_hash(&response.trace_id)),
+        "object": "chat.completion",
+        "created": now_ms() / 1000,
+        "model": request.model,
+        "choices": [{
+            "index": 0,
+            "message": {"role": "assistant", "content": content},
+            "finish_reason": "stop"
+        }],
+        "usage": usage,
+        "limen": {
+            "trace_id": response.trace_id,
+            "decision": response.decision,
+            "stream_accepted": request.stream
+        }
+    })))
 }
 
 async fn stream_events(
@@ -457,6 +551,39 @@ mod tests {
             .unwrap();
         let json: JsonValue = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["decision"], "deny");
+    }
+
+    #[tokio::test]
+    async fn chat_completions_endpoint_returns_openai_shape() {
+        let payload = json!({
+            "model": "gpt-4o-mini",
+            "messages": [
+                {"role": "system", "content": "be careful"},
+                {"role": "user", "content": "what is the weather"}
+            ],
+            "max_tokens": 128
+        });
+        let response = test_router()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["object"], "chat.completion");
+        assert_eq!(json["model"], "gpt-4o-mini");
+        assert_eq!(json["choices"][0]["message"]["role"], "assistant");
+        assert!(json["usage"]["prompt_tokens"].as_u64().unwrap() > 0);
+        assert_eq!(json["limen"]["decision"], "allow");
     }
 
     #[tokio::test]

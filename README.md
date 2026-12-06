@@ -86,6 +86,12 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 
+## Developer compatibility
+
+`POST /v1/chat/completions` accepts the common OpenAI-style fields (`model`, `messages`, `max_tokens`, `stream`) and returns `id`, `object`, `choices` and `usage`, with an extra `limen` block carrying the trace id and decision. The request still runs through the full Limen pipeline before any upstream call.
+
+Boundaries: `stream: true` is accepted for compatibility but this endpoint returns a single JSON response; use `/v1/stream/events` for incremental tool-call auditing. Prompt token counts are a `len/4` approximation unless an upstream adapter reports real usage. MCP tool discovery and A2A task/bus endpoints follow their own shapes and are not wrapped by this compatibility endpoint.
+
 ## How the audit works
 
 A policy declares **forbidden states** (sets of facts), not forbidden strings. Tools declare preconditions (`requires`, `forbids`) and effects (`produces`, `consumes`). For each proposed call the engine:
