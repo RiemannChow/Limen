@@ -2,6 +2,7 @@
 
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
+use crate::stream::{run_stream, StreamReport, StreamRequest};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Response};
@@ -113,6 +114,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/budgets", get(budgets))
         .route("/v1/invoke", post(invoke))
+        .route("/v1/stream/events", post(stream_events))
         .route("/v1/trace", get(trace_query))
         .route("/v1/trace/signals", get(trace_signals))
         .route("/v1/audit/fuzz", post(audit_fuzz))
@@ -162,6 +164,13 @@ async fn invoke(
     Json(request): Json<AgentRequest>,
 ) -> ApiResult<Json<GatewayResponse>> {
     Ok(Json(state.invoke(request)?))
+}
+
+async fn stream_events(
+    State(state): State<Shared>,
+    Json(request): Json<StreamRequest>,
+) -> ApiResult<Json<StreamReport>> {
+    Ok(Json(run_stream(state.audit.clone(), request)?))
 }
 
 async fn trace_query(
