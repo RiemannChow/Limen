@@ -8,7 +8,7 @@ use crate::metrics::Metrics;
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
-use limen_cache::{CacheStore, Router, RoutingRequest};
+use limen_cache::{CacheStore, KvCompatibility, KvRegistry, Router, RoutingRequest};
 use limen_core::{
     now_ms, short_hash, AgentRequest, GatewayResponse, Json, LimenModule, Result, RouteDecision,
     ToolCall,
@@ -21,6 +21,7 @@ use std::sync::Arc;
 pub struct Gateway {
     pub audit: Arc<AuditEngine>,
     pub router: Arc<Router>,
+    pub kv: Arc<KvRegistry>,
     pub registry: Arc<ToolRegistry>,
     pub bus: Arc<Bus>,
     pub traces: Arc<TraceService>,
@@ -58,7 +59,17 @@ impl Gateway {
         let graph = ToolGraph::demo();
         let audit = Arc::new(AuditEngine::new(graph, config.policy()));
         let cache = CacheStore::new(config.cache_capacity_bytes, config.cache_ttl_ms);
-        let router = Arc::new(Router::new(config.models(), cache));
+        let models = config.models();
+        let kv = Arc::new(KvRegistry::default());
+        for model in &models {
+            kv.register(KvCompatibility {
+                model_id: model.id.clone(),
+                family: model.kv_family.clone(),
+                version: "v1".into(),
+                prefix_affinity: true,
+            })?;
+        }
+        let router = Arc::new(Router::with_registry(models, cache, kv.clone()));
         let registry = Arc::new(ToolRegistry::new());
         registry.register_meta_tools()?;
 
@@ -88,6 +99,7 @@ impl Gateway {
         Ok(Self {
             audit,
             router,
+            kv,
             registry,
             bus,
             traces,

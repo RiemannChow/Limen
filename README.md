@@ -77,6 +77,9 @@ The second call is denied even though its own payload is harmless: from that sta
 | `POST` | `/v1/audit/fuzz` | Run a grey-box campaign (`iterations`, `seed`) |
 | `GET` | `/v1/audit/policy` | Current policy |
 | `POST` | `/v1/cache/simulate` | Joint vs price-first simulation |
+| `GET` | `/v1/cache/compat` | KV compatibility registry stats |
+| `POST` | `/v1/cache/pin` | Pin a prompt prefix to a model |
+| `POST` | `/v1/cache/invalidate` | Invalidate a pinned prefix |
 | `GET` | `/mcp/tools/list?intent=...` | Compact tool descriptors |
 | `POST` | `/mcp/tools/call` | `tool_search`, `trace_query`, `audit_explain` or a registered tool |
 | `POST` | `/v1/bus/tasks` | Create a durable task channel |

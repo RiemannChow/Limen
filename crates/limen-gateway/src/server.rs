@@ -14,7 +14,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
 use limen_bus::{Message, MessageKind, SendOutcome, Task};
-use limen_cache::{simulate, SimConfig, SimulationReport};
+use limen_cache::{simulate, KvPin, KvRegistryStats, SimConfig, SimulationReport};
 use limen_core::{
     now_ms, short_hash, AgentRequest, GatewayResponse, Json as JsonValue, LimenError,
 };
@@ -58,6 +58,17 @@ pub struct ChatCompletionRequest {
 
 fn default_chat_model() -> String {
     "gpt-4o-mini".to_string()
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CachePinRequest {
+    pub prefix_hash: u64,
+    pub model_id: String,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct CacheInvalidateRequest {
+    pub prefix_hash: u64,
 }
 
 #[derive(Debug, Deserialize)]
@@ -151,6 +162,9 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/audit/feedback", post(audit_feedback))
         .route("/v1/audit/eval", post(audit_eval))
         .route("/v1/cache/simulate", post(cache_simulate))
+        .route("/v1/cache/compat", get(cache_compat))
+        .route("/v1/cache/pin", post(cache_pin))
+        .route("/v1/cache/invalidate", post(cache_invalidate))
         .route("/mcp/tools/list", get(mcp_tools_list))
         .route("/mcp/tools/call", post(mcp_tools_call))
         .route("/v1/bus/tasks", post(bus_create_task))
@@ -346,6 +360,24 @@ async fn audit_eval(
 
 async fn cache_simulate(Json(config): Json<SimConfig>) -> Json<SimulationReport> {
     Json(simulate(&config))
+}
+
+async fn cache_compat(State(state): State<Shared>) -> Json<KvRegistryStats> {
+    Json(state.kv.stats())
+}
+
+async fn cache_pin(
+    State(state): State<Shared>,
+    Json(request): Json<CachePinRequest>,
+) -> ApiResult<Json<KvPin>> {
+    Ok(Json(state.kv.pin(request.prefix_hash, &request.model_id)?))
+}
+
+async fn cache_invalidate(
+    State(state): State<Shared>,
+    Json(request): Json<CacheInvalidateRequest>,
+) -> Json<JsonValue> {
+    Json(json!({"removed": state.kv.invalidate(request.prefix_hash)}))
 }
 
 async fn mcp_tools_list(

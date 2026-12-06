@@ -1,9 +1,11 @@
 //! Joint decision table: model choice x KV cache action.
 
+use crate::compat::KvRegistry;
 use crate::model::{CacheEntry, CacheStore, ModelSpec, KV_BYTES_PER_TOKEN};
 use limen_core::{LimenModule, Result, RouteDecision};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -69,6 +71,7 @@ struct Candidate {
 pub struct Router {
     models: Vec<ModelSpec>,
     cache: CacheStore,
+    registry: Arc<KvRegistry>,
 }
 
 impl LimenModule for Router {
@@ -79,7 +82,19 @@ impl LimenModule for Router {
 
 impl Router {
     pub fn new(models: Vec<ModelSpec>, cache: CacheStore) -> Self {
-        Self { models, cache }
+        Self::with_registry(models, cache, Arc::new(KvRegistry::default()))
+    }
+
+    pub fn with_registry(
+        models: Vec<ModelSpec>,
+        cache: CacheStore,
+        registry: Arc<KvRegistry>,
+    ) -> Self {
+        Self {
+            models,
+            cache,
+            registry,
+        }
     }
 
     pub fn with_defaults() -> Self {
@@ -97,6 +112,10 @@ impl Router {
         &self.cache
     }
 
+    pub fn registry(&self) -> &KvRegistry {
+        &self.registry
+    }
+
     fn families(&self) -> BTreeSet<String> {
         self.models.iter().map(|m| m.kv_family.clone()).collect()
     }
@@ -105,11 +124,20 @@ impl Router {
     pub fn decide(&self, request: &RoutingRequest) -> Result<Option<RouteDecision>> {
         let now = limen_core::now_ms();
         let all_families = self.families();
+        let pinned = self
+            .registry
+            .pinned_model(request.prefix_hash)
+            .filter(|_| self.registry.pin_is_current(request.prefix_hash));
         let mut candidates: Vec<Candidate> = Vec::new();
 
         for model in &self.models {
             if request.input_tokens > model.max_context {
                 continue;
+            }
+            if let Some(pinned_model) = &pinned {
+                if model.id != *pinned_model {
+                    continue;
+                }
             }
             let exact = self.cache.peek(
                 request.prefix_hash,
@@ -376,5 +404,39 @@ mod tests {
             .expect("decision");
         assert_eq!(decision.model_id, "gpt-4o-mini");
         assert_eq!(decision.cache_action, "recompute");
+    }
+
+    #[test]
+    fn pinned_prefix_constrains_the_decision_table() {
+        use crate::compat::KvCompatibility;
+
+        let registry = Arc::new(KvRegistry::default());
+        for model in ModelSpec::demo_models() {
+            registry
+                .register(KvCompatibility {
+                    model_id: model.id.clone(),
+                    family: model.kv_family,
+                    version: "v1".into(),
+                    prefix_affinity: true,
+                })
+                .unwrap();
+        }
+        registry.pin(77, "gpt-4o").unwrap();
+        let router = Router::with_registry(
+            ModelSpec::demo_models(),
+            CacheStore::new(64 * 1024 * 1024, 60_000),
+            registry,
+        );
+        let decision = router
+            .decide(&RoutingRequest {
+                prefix_hash: 77,
+                input_tokens: 1000,
+                output_tokens: 100,
+                deadline_ms: 10_000,
+                latency_weight: 0.0,
+            })
+            .unwrap()
+            .expect("decision");
+        assert_eq!(decision.model_id, "gpt-4o");
     }
 }
