@@ -6,6 +6,7 @@ mod console;
 mod metrics;
 mod pipeline;
 mod server;
+mod stream;
 mod upstream;
 
 use clap::{Parser, Subcommand};
