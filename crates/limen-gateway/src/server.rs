@@ -1,5 +1,6 @@
 //! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
 
+use crate::feedback::FeedbackOutcome;
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
@@ -11,8 +12,8 @@ use axum::{Json, Router};
 use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
 use limen_bus::{Message, MessageKind, SendOutcome, Task};
 use limen_cache::{simulate, SimConfig, SimulationReport};
-use limen_core::{AgentRequest, GatewayResponse, Json as JsonValue, LimenError};
-use limen_trace::{LearningReport, TraceQuery};
+use limen_core::{now_ms, AgentRequest, GatewayResponse, Json as JsonValue, LimenError};
+use limen_trace::{LearningReport, Span, SpanKind, TraceQuery};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Arc;
@@ -31,6 +32,12 @@ pub struct ToolCallRequest {
     pub name: String,
     #[serde(default)]
     pub arguments: JsonValue,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct FeedbackRequest {
+    #[serde(default)]
+    pub apply: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -119,6 +126,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/trace/signals", get(trace_signals))
         .route("/v1/audit/fuzz", post(audit_fuzz))
         .route("/v1/audit/policy", get(audit_policy))
+        .route("/v1/audit/feedback", post(audit_feedback))
         .route("/v1/cache/simulate", post(cache_simulate))
         .route("/mcp/tools/list", get(mcp_tools_list))
         .route("/mcp/tools/call", post(mcp_tools_call))
@@ -189,16 +197,36 @@ async fn audit_fuzz(
     State(state): State<Shared>,
     Json(config): Json<FuzzConfig>,
 ) -> Json<FuzzReport> {
-    let _ = &state;
-    Json(greybox_fuzz(
-        state.audit.graph(),
-        state.audit.policy(),
-        &config,
-    ))
+    let policy = state.audit.policy();
+    Json(greybox_fuzz(state.audit.graph(), &policy, &config))
 }
 
 async fn audit_policy(State(state): State<Shared>) -> Json<Policy> {
-    Json(state.audit.policy().clone())
+    Json(state.audit.policy())
+}
+
+async fn audit_feedback(
+    State(state): State<Shared>,
+    Json(request): Json<FeedbackRequest>,
+) -> Json<FeedbackOutcome> {
+    let report = state.traces.report();
+    let mut policy = state.audit.policy();
+    let outcome = state.feedback.run(&report, &mut policy, request.apply);
+    if outcome.applied {
+        state.audit.apply_policy(policy);
+        let started = now_ms();
+        let mut span = Span::new(
+            "feedback",
+            "gateway",
+            "policy",
+            "policy.feedback",
+            SpanKind::Audit,
+            started,
+        );
+        span.message = outcome.reason.clone();
+        state.traces.record(span.finish(started));
+    }
+    Json(outcome)
 }
 
 async fn cache_simulate(Json(config): Json<SimConfig>) -> Json<SimulationReport> {
