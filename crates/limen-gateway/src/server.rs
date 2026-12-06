@@ -111,6 +111,7 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
         .route("/v1/usage", get(usage))
+        .route("/v1/budgets", get(budgets))
         .route("/v1/invoke", post(invoke))
         .route("/v1/trace", get(trace_query))
         .route("/v1/trace/signals", get(trace_signals))
@@ -150,6 +151,10 @@ async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
 
 async fn usage(State(state): State<Shared>) -> Json<UsageSnapshot> {
     Json(state.metrics.usage_snapshot())
+}
+
+async fn budgets(State(state): State<Shared>) -> Json<JsonValue> {
+    Json(json!(state.budgets.snapshot()))
 }
 
 async fn invoke(
