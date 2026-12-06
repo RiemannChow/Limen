@@ -1,5 +1,6 @@
 //! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
 
+use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -109,6 +110,7 @@ pub fn router(state: Shared) -> Router {
         .route("/console", get(console))
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
+        .route("/v1/usage", get(usage))
         .route("/v1/invoke", post(invoke))
         .route("/v1/trace", get(trace_query))
         .route("/v1/trace/signals", get(trace_signals))
@@ -144,6 +146,10 @@ async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
         [("content-type", "text/plain; version=0.0.4")],
         state.metrics.render(),
     )
+}
+
+async fn usage(State(state): State<Shared>) -> Json<UsageSnapshot> {
+    Json(state.metrics.usage_snapshot())
 }
 
 async fn invoke(
@@ -388,5 +394,51 @@ mod tests {
             .unwrap();
         let json: JsonValue = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["decision"], "deny");
+    }
+
+    #[tokio::test]
+    async fn usage_endpoint_counts_invoked_tokens() {
+        let state = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        let app = router(state.clone());
+        let payload = json!({
+            "agent_id": "planner",
+            "session_id": "usage-session",
+            "intent": "weather",
+            "prompt_prefix": "system: careful",
+            "input_tokens": 3000,
+            "expected_output_tokens": 256
+        });
+        let invoke_response = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/invoke")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invoke_response.status(), StatusCode::OK);
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["input_tokens"], 3000);
+        assert_eq!(json["output_tokens"], 256);
+        assert_eq!(json["requests_with_usage"], 1);
+        assert!(!json["by_model"].as_object().unwrap().is_empty());
     }
 }

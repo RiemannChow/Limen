@@ -177,6 +177,11 @@
     </div>
   </div>
   <div class="card">
+    <h2>Token / 成本监测</h2>
+    <p class="hint">按模型统计调用次数、输入/输出/缓存 token 与估算成本。来自网关自身的联合路由决策。</p>
+    <div id="usage-result" class="result">加载中…</div>
+  </div>
+  <div class="card">
     <h2>计数器</h2>
     <pre id="overview-metrics">加载中…</pre>
   </div>
@@ -359,6 +364,29 @@ $$('.tab').forEach(btn => btn.addEventListener('click', () => {
   $('#p-' + btn.dataset.panel).classList.add('active');
 }));
 
+// Token / cost usage
+async function loadUsage() {
+  try {
+    const d = await api('/v1/usage');
+    const rows = Object.entries(d.by_model || {}).map(([model, u]) =>
+      '<tr><td class="mono">' + esc(model) + '</td><td>' + u.calls +
+      '</td><td>' + u.input_tokens + '</td><td>' + u.output_tokens +
+      '</td><td>' + u.cached_tokens + '</td><td>$' + u.cost_usd.toFixed(6) + '</td></tr>'
+    ).join('');
+    $('#usage-result').innerHTML =
+      '<div class="metrics">' +
+      metric('输入 token', d.input_tokens) +
+      metric('输出 token', d.output_tokens) +
+      metric('缓存 token', d.cached_tokens) +
+      metric('估算成本', '$' + d.estimated_cost_usd.toFixed(6)) +
+      '</div>' +
+      '<table><thead><tr><th>模型</th><th>调用</th><th>输入</th><th>输出</th><th>缓存</th><th>成本</th></tr></thead><tbody>' +
+      (rows || '<tr><td colspan="6">暂无调用</td></tr>') + '</tbody></table>';
+  } catch (err) {
+    $('#usage-result').innerHTML = '<div class="err">' + esc(err.message) + '</div>';
+  }
+}
+
 // Health + overview
 async function loadOverview() {
   try {
@@ -373,6 +401,7 @@ async function loadOverview() {
       '<dt>模块</dt><dd>' + h.modules.map(esc).join(' · ') + '</dd>';
     const text = await (await fetch('/metrics')).text();
     $('#overview-metrics').textContent = text.trim();
+    await loadUsage();
   } catch (err) {
     $('#dot').className = 'dot off';
     $('#status-text').textContent = '网关不可达';

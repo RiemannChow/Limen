@@ -83,7 +83,8 @@ The second call is denied even though its own payload is harmless: from that sta
 | `POST` | `/v1/bus/tasks/{id}/messages` | Send; returns sequence + optional backpressure |
 | `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | Consume one message |
 | `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | Replay the immutable log |
-| `GET` | `/metrics` | Prometheus-style counters |
+| `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
+| `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 
 ## How the audit works
 
@@ -115,6 +116,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
 - The bus journal is append-only JSONL on local disk. Multi-replica durability, exactly-once delivery and auth are outside this first version.
 - Limen does not proxy an upstream model yet: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials.
+- Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
 
 ## License
 

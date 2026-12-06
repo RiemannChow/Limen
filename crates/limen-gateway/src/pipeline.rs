@@ -256,9 +256,17 @@ impl Gateway {
             if decision.cache_action == "reuse" {
                 Metrics::bump(&self.metrics.cache_reuse);
             }
+            let cost_usd = decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+            self.metrics.record_usage(
+                &decision.model_id,
+                request.input_tokens,
+                request.expected_output_tokens,
+                decision.cached_tokens,
+                cost_usd,
+            );
             let mut span = self.span(&trace_id, &request, "route", SpanKind::Route, started);
             span.model = Some(decision.model_id.clone());
-            span.cost_usd = decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+            span.cost_usd = cost_usd;
             span.tokens_in = request.input_tokens.saturating_sub(decision.cached_tokens);
             span.tokens_out = request.expected_output_tokens;
             span.message = decision.explanation.clone();

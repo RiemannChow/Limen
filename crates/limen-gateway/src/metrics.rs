@@ -1,7 +1,45 @@
-//! Minimal Prometheus-style counters for the gateway data plane.
+//! Lightweight Prometheus-style counters plus per-model token usage accounting.
+//!
+//! Usage is recorded from the gateway's own joint routing decisions. The gateway
+//! does not proxy an upstream model in this version, so token counts are the
+//! counts declared by the caller and cost is an estimate from the routing table.
 
+use serde::Serialize;
+use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::Instant;
+
+#[derive(Debug, Clone, Default)]
+struct ModelUsageRaw {
+    calls: u64,
+    input_tokens: u64,
+    output_tokens: u64,
+    cached_tokens: u64,
+    cost_micro_usd: u64,
+}
+
+/// Per-model usage exposed through `/v1/usage`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ModelUsage {
+    pub calls: u64,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Process-wide usage snapshot exposed through `/v1/usage`.
+#[derive(Debug, Clone, Serialize)]
+pub struct UsageSnapshot {
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cached_tokens: u64,
+    pub billable_input_tokens: u64,
+    pub estimated_cost_usd: f64,
+    pub requests_with_usage: u64,
+    pub by_model: BTreeMap<String, ModelUsage>,
+}
 
 #[derive(Debug, Default)]
 pub struct Metrics {
@@ -12,13 +50,18 @@ pub struct Metrics {
     pub errors: AtomicU64,
     pub cache_reuse: AtomicU64,
     pub backpressure: AtomicU64,
-    pub started: std::sync::Mutex<Option<Instant>>,
+    input_tokens: AtomicU64,
+    output_tokens: AtomicU64,
+    cached_tokens: AtomicU64,
+    cost_micro_usd: AtomicU64,
+    usage: Mutex<BTreeMap<String, ModelUsageRaw>>,
+    started: Mutex<Option<Instant>>,
 }
 
 impl Metrics {
     pub fn new() -> Self {
         Self {
-            started: std::sync::Mutex::new(Some(Instant::now())),
+            started: Mutex::new(Some(Instant::now())),
             ..Self::default()
         }
     }
@@ -31,6 +74,69 @@ impl Metrics {
         counter.load(Ordering::Relaxed)
     }
 
+    /// Record one routed request's token usage and estimated cost.
+    pub fn record_usage(
+        &self,
+        model: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+        cached_tokens: u64,
+        cost_usd: f64,
+    ) {
+        let cached = cached_tokens.min(input_tokens);
+        let micros = (cost_usd.max(0.0) * 1_000_000.0).round() as u64;
+        self.input_tokens.fetch_add(input_tokens, Ordering::Relaxed);
+        self.output_tokens
+            .fetch_add(output_tokens, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
+        self.cost_micro_usd.fetch_add(micros, Ordering::Relaxed);
+
+        if let Ok(mut usage) = self.usage.lock() {
+            let entry = usage.entry(model.to_string()).or_default();
+            entry.calls += 1;
+            entry.input_tokens += input_tokens;
+            entry.output_tokens += output_tokens;
+            entry.cached_tokens += cached;
+            entry.cost_micro_usd += micros;
+        }
+    }
+
+    /// Consistent view of the aggregate and per-model counters.
+    pub fn usage_snapshot(&self) -> UsageSnapshot {
+        let input_tokens = self.input_tokens.load(Ordering::Relaxed);
+        let output_tokens = self.output_tokens.load(Ordering::Relaxed);
+        let cached_tokens = self.cached_tokens.load(Ordering::Relaxed);
+        let micro_usd = self.cost_micro_usd.load(Ordering::Relaxed);
+        let mut requests_with_usage = 0;
+        let mut by_model = BTreeMap::new();
+
+        if let Ok(usage) = self.usage.lock() {
+            for (model, raw) in usage.iter() {
+                requests_with_usage += raw.calls;
+                by_model.insert(
+                    model.clone(),
+                    ModelUsage {
+                        calls: raw.calls,
+                        input_tokens: raw.input_tokens,
+                        output_tokens: raw.output_tokens,
+                        cached_tokens: raw.cached_tokens,
+                        cost_usd: raw.cost_micro_usd as f64 / 1_000_000.0,
+                    },
+                );
+            }
+        }
+
+        UsageSnapshot {
+            input_tokens,
+            output_tokens,
+            cached_tokens,
+            billable_input_tokens: input_tokens.saturating_sub(cached_tokens),
+            estimated_cost_usd: micro_usd as f64 / 1_000_000.0,
+            requests_with_usage,
+            by_model,
+        }
+    }
+
     pub fn uptime_ms(&self) -> u128 {
         self.started
             .lock()
@@ -41,6 +147,7 @@ impl Metrics {
     }
 
     pub fn render(&self) -> String {
+        let snapshot = self.usage_snapshot();
         let mut lines = vec![
             "# TYPE limen_requests_total counter".to_string(),
             format!("limen_requests_total {}", Self::get(&self.requests)),
@@ -63,12 +170,64 @@ impl Metrics {
             format!("limen_cache_reuse_total {}", Self::get(&self.cache_reuse)),
             "# TYPE limen_backpressure_total counter".to_string(),
             format!("limen_backpressure_total {}", Self::get(&self.backpressure)),
+            "# TYPE limen_tokens_total counter".to_string(),
+            format!(
+                "limen_tokens_total{{direction=\"input\"}} {}",
+                snapshot.input_tokens
+            ),
+            format!(
+                "limen_tokens_total{{direction=\"output\"}} {}",
+                snapshot.output_tokens
+            ),
+            format!(
+                "limen_tokens_total{{direction=\"cached\"}} {}",
+                snapshot.cached_tokens
+            ),
+            "# TYPE limen_estimated_cost_usd counter".to_string(),
+            format!(
+                "limen_estimated_cost_usd {:.6}",
+                snapshot.estimated_cost_usd
+            ),
             "# TYPE limen_uptime_milliseconds gauge".to_string(),
             format!("limen_uptime_milliseconds {}", self.uptime_ms()),
         ];
+
+        lines.push("# TYPE limen_model_requests_total counter".to_string());
+        lines.push("# TYPE limen_model_tokens_total counter".to_string());
+        lines.push("# TYPE limen_model_estimated_cost_usd counter".to_string());
+        for (model, usage) in &snapshot.by_model {
+            let model = escape_label(model);
+            lines.push(format!(
+                "limen_model_requests_total{{model=\"{model}\"}} {}",
+                usage.calls
+            ));
+            lines.push(format!(
+                "limen_model_tokens_total{{model=\"{model}\",direction=\"input\"}} {}",
+                usage.input_tokens
+            ));
+            lines.push(format!(
+                "limen_model_tokens_total{{model=\"{model}\",direction=\"output\"}} {}",
+                usage.output_tokens
+            ));
+            lines.push(format!(
+                "limen_model_tokens_total{{model=\"{model}\",direction=\"cached\"}} {}",
+                usage.cached_tokens
+            ));
+            lines.push(format!(
+                "limen_model_estimated_cost_usd{{model=\"{model}\"}} {:.6}",
+                usage.cost_usd
+            ));
+        }
         lines.push(String::new());
         lines.join("\n")
     }
+}
+
+fn escape_label(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\n', " ")
 }
 
 #[cfg(test)]
@@ -82,5 +241,29 @@ mod tests {
         let text = metrics.render();
         assert!(text.contains("limen_requests_total 1"));
         assert!(text.contains("decision=\"deny\""));
+    }
+
+    #[test]
+    fn records_tokens_and_cost_per_model() {
+        let metrics = Metrics::new();
+        metrics.record_usage("model-a", 4000, 512, 1500, 0.012345);
+        metrics.record_usage("model-a", 1000, 128, 0, 0.005);
+        metrics.record_usage("model-b", 200, 64, 0, 0.001);
+
+        let snapshot = metrics.usage_snapshot();
+        assert_eq!(snapshot.input_tokens, 5200);
+        assert_eq!(snapshot.output_tokens, 704);
+        assert_eq!(snapshot.cached_tokens, 1500);
+        assert_eq!(snapshot.billable_input_tokens, 3700);
+        assert_eq!(snapshot.requests_with_usage, 3);
+        assert_eq!(snapshot.by_model["model-a"].calls, 2);
+        assert!((snapshot.estimated_cost_usd - 0.018345).abs() < 1e-9);
+
+        let text = metrics.render();
+        assert!(text.contains("limen_tokens_total{direction=\"input\"} 5200"));
+        assert!(text.contains("limen_model_requests_total{model=\"model-a\"} 2"));
+        assert!(
+            text.contains("limen_model_tokens_total{model=\"model-b\",direction=\"output\"} 64")
+        );
     }
 }
