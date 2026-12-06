@@ -1,5 +1,6 @@
 //! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
 
+use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
@@ -127,6 +128,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/audit/fuzz", post(audit_fuzz))
         .route("/v1/audit/policy", get(audit_policy))
         .route("/v1/audit/feedback", post(audit_feedback))
+        .route("/v1/audit/eval", post(audit_eval))
         .route("/v1/cache/simulate", post(cache_simulate))
         .route("/mcp/tools/list", get(mcp_tools_list))
         .route("/mcp/tools/call", post(mcp_tools_call))
@@ -227,6 +229,19 @@ async fn audit_feedback(
         state.traces.record(span.finish(started));
     }
     Json(outcome)
+}
+
+async fn audit_eval(
+    State(state): State<Shared>,
+    Json(request): Json<ReplayRequest>,
+) -> Json<ReplayReport> {
+    let query = TraceQuery {
+        limit: request.limit.max(1),
+        ..TraceQuery::default()
+    };
+    let spans = state.traces.query(&query);
+    let baseline = state.audit.policy();
+    Json(replay(&spans, &baseline, &request))
 }
 
 async fn cache_simulate(Json(config): Json<SimConfig>) -> Json<SimulationReport> {

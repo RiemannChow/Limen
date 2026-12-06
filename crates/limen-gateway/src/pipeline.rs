@@ -172,6 +172,10 @@ impl Gateway {
                             started,
                         )
                         .with_tool(call.tool.as_str())
+                        .with_attribute(
+                            "observation",
+                            observation.map(|v| v.to_string()).unwrap_or_default(),
+                        )
                         .finish(started),
                     );
                 }
@@ -188,6 +192,10 @@ impl Gateway {
                             started,
                         )
                         .with_tool(call.tool.as_str())
+                        .with_attribute(
+                            "observation",
+                            observation.map(|v| v.to_string()).unwrap_or_default(),
+                        )
                         .status(SpanStatus::Error)
                         .with_message(format!("escalate: hidden={hidden:?}"))
                         .finish(started),
@@ -211,6 +219,10 @@ impl Gateway {
                             started,
                         )
                         .with_tool(call.tool.as_str())
+                        .with_attribute(
+                            "observation",
+                            observation.map(|v| v.to_string()).unwrap_or_default(),
+                        )
                         .status(SpanStatus::Denied)
                         .with_message(format!("{invariant}: {path:?}"))
                         .finish(started),
