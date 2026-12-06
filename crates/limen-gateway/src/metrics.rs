@@ -36,7 +36,12 @@ pub struct UsageSnapshot {
     pub output_tokens: u64,
     pub cached_tokens: u64,
     pub billable_input_tokens: u64,
+    pub real_prompt_tokens: u64,
+    pub real_completion_tokens: u64,
+    pub real_cached_tokens: u64,
+    pub real_total_tokens: u64,
     pub estimated_cost_usd: f64,
+    pub budget_rejections: u64,
     pub requests_with_usage: u64,
     pub by_model: BTreeMap<String, ModelUsage>,
 }
@@ -54,6 +59,10 @@ pub struct Metrics {
     output_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     cost_micro_usd: AtomicU64,
+    real_prompt_tokens: AtomicU64,
+    real_completion_tokens: AtomicU64,
+    real_cached_tokens: AtomicU64,
+    budget_rejections: AtomicU64,
     usage: Mutex<BTreeMap<String, ModelUsageRaw>>,
     started: Mutex<Option<Instant>>,
 }
@@ -101,12 +110,34 @@ impl Metrics {
         }
     }
 
+    /// Record tokens actually reported by an upstream provider.
+    pub fn record_real_usage(
+        &self,
+        prompt_tokens: u64,
+        completion_tokens: u64,
+        cached_tokens: u64,
+    ) {
+        self.real_prompt_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        self.real_completion_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        self.real_cached_tokens
+            .fetch_add(cached_tokens, Ordering::Relaxed);
+    }
+
+    pub fn bump_budget_rejection(&self) {
+        Self::bump(&self.budget_rejections);
+    }
+
     /// Consistent view of the aggregate and per-model counters.
     pub fn usage_snapshot(&self) -> UsageSnapshot {
         let input_tokens = self.input_tokens.load(Ordering::Relaxed);
         let output_tokens = self.output_tokens.load(Ordering::Relaxed);
         let cached_tokens = self.cached_tokens.load(Ordering::Relaxed);
         let micro_usd = self.cost_micro_usd.load(Ordering::Relaxed);
+        let real_prompt_tokens = self.real_prompt_tokens.load(Ordering::Relaxed);
+        let real_completion_tokens = self.real_completion_tokens.load(Ordering::Relaxed);
+        let real_cached_tokens = self.real_cached_tokens.load(Ordering::Relaxed);
         let mut requests_with_usage = 0;
         let mut by_model = BTreeMap::new();
 
@@ -131,7 +162,12 @@ impl Metrics {
             output_tokens,
             cached_tokens,
             billable_input_tokens: input_tokens.saturating_sub(cached_tokens),
+            real_prompt_tokens,
+            real_completion_tokens,
+            real_cached_tokens,
+            real_total_tokens: real_prompt_tokens + real_completion_tokens,
             estimated_cost_usd: micro_usd as f64 / 1_000_000.0,
+            budget_rejections: Self::get(&self.budget_rejections),
             requests_with_usage,
             by_model,
         }
@@ -187,6 +223,24 @@ impl Metrics {
             format!(
                 "limen_estimated_cost_usd {:.6}",
                 snapshot.estimated_cost_usd
+            ),
+            "# TYPE limen_real_tokens_total counter".to_string(),
+            format!(
+                "limen_real_tokens_total{{direction=\"prompt\"}} {}",
+                snapshot.real_prompt_tokens
+            ),
+            format!(
+                "limen_real_tokens_total{{direction=\"completion\"}} {}",
+                snapshot.real_completion_tokens
+            ),
+            format!(
+                "limen_real_tokens_total{{direction=\"cached\"}} {}",
+                snapshot.real_cached_tokens
+            ),
+            "# TYPE limen_budget_rejections_total counter".to_string(),
+            format!(
+                "limen_budget_rejections_total {}",
+                snapshot.budget_rejections
             ),
             "# TYPE limen_uptime_milliseconds gauge".to_string(),
             format!("limen_uptime_milliseconds {}", self.uptime_ms()),

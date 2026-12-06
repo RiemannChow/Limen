@@ -1,5 +1,6 @@
 //! Limen CLI: run the gateway, fuzz the policy, or simulate the cache scheduler.
 
+mod budget;
 mod config;
 mod console;
 mod metrics;

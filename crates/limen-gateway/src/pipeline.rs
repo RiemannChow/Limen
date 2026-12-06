@@ -1,5 +1,6 @@
 //! The end-to-end execution boundary: audit -> tool surface -> route -> bus -> trace.
 
+use crate::budget::BudgetLedger;
 use crate::config::GatewayConfig;
 use crate::metrics::Metrics;
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
@@ -22,6 +23,7 @@ pub struct Gateway {
     pub bus: Arc<Bus>,
     pub traces: Arc<TraceService>,
     pub metrics: Arc<Metrics>,
+    pub budgets: Arc<BudgetLedger>,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
     bus_capacity: usize,
@@ -35,6 +37,19 @@ impl LimenModule for Gateway {
 
 impl Gateway {
     pub fn new(config: &GatewayConfig) -> Result<Self> {
+        let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
+            Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
+            None => None,
+        };
+        Self::with_upstream(config, upstream)
+    }
+
+    /// Build a gateway with a caller-supplied upstream, used for tests and
+    /// for embedding alternative transports.
+    pub fn with_upstream(
+        config: &GatewayConfig,
+        upstream: Option<Arc<dyn Upstream>>,
+    ) -> Result<Self> {
         config.validate()?;
         let graph = ToolGraph::demo();
         let audit = Arc::new(AuditEngine::new(graph, config.policy()));
@@ -65,10 +80,7 @@ impl Gateway {
             None => Arc::new(Bus::new()),
         };
         let traces = Arc::new(TraceService::new(config.trace_capacity));
-        let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
-            Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
-            None => None,
-        };
+        let budgets = Arc::new(BudgetLedger::new(config.budgets.clone()));
         Ok(Self {
             audit,
             router,
@@ -76,6 +88,7 @@ impl Gateway {
             bus,
             traces,
             metrics: Arc::new(Metrics::new()),
+            budgets,
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
@@ -281,6 +294,34 @@ impl Gateway {
             self.traces.record(span.finish(started));
         }
 
+        // Budget gate: reject before any upstream call or delegation.
+        if let Some(decision) = &route {
+            let cost = decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+            let billable = request
+                .input_tokens
+                .saturating_sub(decision.cached_tokens)
+                .saturating_add(request.expected_output_tokens);
+            if let Err(error) = self.budgets.check(&request.agent_id, billable, cost) {
+                self.metrics.bump_budget_rejection();
+                self.traces.record(
+                    self.span(&trace_id, &request, "budget", SpanKind::Gateway, started)
+                        .status(SpanStatus::Denied)
+                        .with_message(error.to_string().as_str())
+                        .finish(started),
+                );
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason: error.to_string(),
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"verdicts": verdicts}),
+                    upstream: None,
+                });
+            }
+        }
+
         // Optional upstream proxying. Fail closed when a configured provider
         // cannot serve the turn; the control-plane decision is not enough on
         // its own once an upstream is registered.
@@ -304,6 +345,23 @@ impl Gateway {
                 match upstream.chat(call) {
                     Ok(response) => {
                         let value = serde_json::to_value(&response)?;
+                        self.metrics.record_real_usage(
+                            response.usage.prompt_tokens,
+                            response.usage.completion_tokens,
+                            response.usage.cached_tokens,
+                        );
+                        if let Some(decision) = &route {
+                            let cost = decision.estimated_input_cost_usd
+                                + decision.estimated_output_cost_usd;
+                            self.budgets.charge(
+                                &request.agent_id,
+                                response
+                                    .usage
+                                    .prompt_tokens
+                                    .saturating_add(response.usage.completion_tokens),
+                                cost,
+                            );
+                        }
                         self.traces.record(
                             self.span(
                                 &trace_id,
@@ -410,6 +468,8 @@ impl Gateway {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::budget::AgentBudget;
+    use crate::upstream::{MockUpstream, UpstreamResponse, Usage};
     use serde_json::json;
 
     fn request(calls: Vec<ToolCall>, intent: &str) -> AgentRequest {
@@ -467,5 +527,48 @@ mod tests {
         assert!(gateway.registry.len() >= 9);
         let hits = gateway.registry.search("send an email message", 3);
         assert!(!hits.is_empty());
+    }
+
+    #[test]
+    fn denies_turn_that_would_exceed_agent_budget() {
+        let mut config = GatewayConfig::default();
+        config.budgets.insert(
+            "planner".into(),
+            AgentBudget {
+                max_tokens: 10,
+                max_cost_usd: 0.001,
+            },
+        );
+        let gateway = Gateway::new(&config).unwrap();
+        let response = gateway.invoke(request(vec![], "weather")).unwrap();
+        assert_eq!(response.decision, "deny");
+        assert!(response.reason.contains("budget exceeded"));
+        assert_eq!(gateway.metrics.usage_snapshot().budget_rejections, 1);
+    }
+
+    #[test]
+    fn records_real_usage_from_upstream_response() {
+        let upstream = Arc::new(MockUpstream {
+            response: UpstreamResponse {
+                id: "mock-1".into(),
+                model: "mock-model".into(),
+                content: "ok".into(),
+                usage: Usage {
+                    prompt_tokens: 777,
+                    completion_tokens: 33,
+                    total_tokens: 810,
+                    cached_tokens: 11,
+                },
+                finish_reason: Some("stop".into()),
+            },
+        });
+        let gateway = Gateway::with_upstream(&GatewayConfig::default(), Some(upstream)).unwrap();
+        let response = gateway.invoke(request(vec![], "weather")).unwrap();
+        assert!(response.upstream.is_some());
+        let usage = gateway.metrics.usage_snapshot();
+        assert_eq!(usage.real_prompt_tokens, 777);
+        assert_eq!(usage.real_completion_tokens, 33);
+        assert_eq!(usage.real_cached_tokens, 11);
+        assert_eq!(usage.real_total_tokens, 810);
     }
 }

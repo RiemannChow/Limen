@@ -6,8 +6,10 @@ use limen_cache::ModelSpec;
 use limen_core::{LimenError, Result};
 use limen_mcp::ToolDescriptor;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::budget::AgentBudget;
 use crate::upstream::UpstreamConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -32,6 +34,8 @@ pub struct GatewayConfig {
     pub top_k: usize,
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
+    #[serde(default)]
+    pub budgets: BTreeMap<String, AgentBudget>,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -63,6 +67,7 @@ impl Default for GatewayConfig {
             tools: Vec::new(),
             top_k: default_top_k(),
             upstream: None,
+            budgets: BTreeMap::new(),
         }
     }
 }
