@@ -189,6 +189,9 @@ pub struct GatewayResponse {
     pub route: Option<RouteDecision>,
     /// Audit details, including the reachable violating path when denied.
     pub audit: Json,
+    /// Provider response when an upstream adapter is configured.
+    #[serde(default)]
+    pub upstream: Option<Json>,
 }
 
 /// Errors returned by every Limen module.

@@ -1,0 +1,355 @@
+//! Pluggable upstream model adapters.
+//!
+//! The first implementation targets the OpenAI-compatible chat-completions
+//! shape. It is deliberately behind a trait so local models and other
+//! providers can be added without touching the gateway pipeline.
+
+use limen_core::{now_ms, Json, LimenError, Result};
+use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+impl ChatMessage {
+    pub fn new(role: impl Into<String>, content: impl Into<String>) -> Self {
+        Self {
+            role: role.into(),
+            content: content.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamRequest {
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub stream: bool,
+    #[serde(default)]
+    pub temperature: Option<f64>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamResponse {
+    pub id: String,
+    pub model: String,
+    pub content: String,
+    pub usage: Usage,
+    #[serde(default)]
+    pub finish_reason: Option<String>,
+}
+
+/// Runtime configuration for an HTTP upstream.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpstreamConfig {
+    pub endpoint: String,
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_retries")]
+    pub max_retries: usize,
+    #[serde(default = "default_breaker_threshold")]
+    pub breaker_threshold: u64,
+    #[serde(default = "default_breaker_cooldown_ms")]
+    pub breaker_cooldown_ms: u128,
+}
+
+fn default_timeout_ms() -> u64 {
+    30_000
+}
+fn default_max_retries() -> usize {
+    2
+}
+fn default_breaker_threshold() -> u64 {
+    5
+}
+fn default_breaker_cooldown_ms() -> u128 {
+    10_000
+}
+
+impl Default for UpstreamConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: String::new(),
+            api_key: None,
+            timeout_ms: default_timeout_ms(),
+            max_retries: default_max_retries(),
+            breaker_threshold: default_breaker_threshold(),
+            breaker_cooldown_ms: default_breaker_cooldown_ms(),
+        }
+    }
+}
+
+impl UpstreamConfig {
+    pub fn validate(&self) -> Result<()> {
+        if self.endpoint.trim().is_empty() {
+            return Err(LimenError::InvalidInput(
+                "upstream.endpoint must not be empty".into(),
+            ));
+        }
+        if self.timeout_ms == 0 {
+            return Err(LimenError::InvalidInput(
+                "upstream.timeout_ms must be > 0".into(),
+            ));
+        }
+        if self.breaker_threshold == 0 {
+            return Err(LimenError::InvalidInput(
+                "upstream.breaker_threshold must be > 0".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Provider-neutral adapter used by the gateway pipeline.
+pub trait Upstream: Send + Sync {
+    fn name(&self) -> &'static str;
+    fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse>;
+}
+
+/// Failure counter that temporarily opens after repeated failures.
+#[derive(Debug, Default)]
+pub struct CircuitBreaker {
+    failures: AtomicU64,
+    open_until_ms: AtomicU64,
+}
+
+impl CircuitBreaker {
+    pub fn before_call(&self) -> Result<()> {
+        let until = self.open_until_ms.load(Ordering::Relaxed);
+        if u128::from(until) > now_ms() {
+            return Err(LimenError::Capacity(format!(
+                "upstream circuit open until {until}ms"
+            )));
+        }
+        Ok(())
+    }
+
+    pub fn record_success(&self) {
+        self.failures.store(0, Ordering::Relaxed);
+        self.open_until_ms.store(0, Ordering::Relaxed);
+    }
+
+    pub fn record_failure(&self, threshold: u64, cooldown_ms: u128) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        if failures >= threshold {
+            self.open_until_ms
+                .store((now_ms() + cooldown_ms) as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Blocking HTTP adapter for OpenAI-compatible endpoints.
+pub struct HttpUpstream {
+    config: UpstreamConfig,
+    breaker: CircuitBreaker,
+}
+
+impl HttpUpstream {
+    pub fn new(config: UpstreamConfig) -> Result<Self> {
+        config.validate()?;
+        Ok(Self {
+            config,
+            breaker: CircuitBreaker::default(),
+        })
+    }
+}
+
+impl Upstream for HttpUpstream {
+    fn name(&self) -> &'static str {
+        "openai-compatible-http"
+    }
+
+    fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse> {
+        self.breaker.before_call()?;
+        let mut last_error = String::from("no attempt made");
+        let auth = self
+            .config
+            .api_key
+            .as_ref()
+            .map(|key| format!("Bearer {key}"));
+
+        for attempt in 0..=self.config.max_retries {
+            let mut call = ureq::post(&self.config.endpoint)
+                .timeout(Duration::from_millis(self.config.timeout_ms));
+            if let Some(header) = &auth {
+                call = call.set("Authorization", header);
+            }
+            match call.send_json(serde_json::to_value(&request)?) {
+                Ok(response) => {
+                    let body: Json = response.into_json()?;
+                    let parsed = parse_openai_response(&body)?;
+                    self.breaker.record_success();
+                    return Ok(parsed);
+                }
+                Err(ureq::Error::Status(code, _)) => {
+                    last_error = format!("upstream returned HTTP {code}");
+                    if (500..600).contains(&code) || code == 429 {
+                        continue;
+                    }
+                    break;
+                }
+                Err(error) => {
+                    last_error = error.to_string();
+                }
+            }
+            let _ = attempt;
+        }
+
+        self.breaker.record_failure(
+            self.config.breaker_threshold,
+            self.config.breaker_cooldown_ms,
+        );
+        Err(LimenError::Storage(format!(
+            "upstream call failed after {} attempts: {last_error}",
+            self.config.max_retries + 1
+        )))
+    }
+}
+
+/// Parse the subset of an OpenAI-compatible response Limen needs.
+pub fn parse_openai_response(body: &Json) -> Result<UpstreamResponse> {
+    let id = body
+        .get("id")
+        .and_then(Json::as_str)
+        .unwrap_or("chatcmpl-limen")
+        .to_string();
+    let model = body
+        .get("model")
+        .and_then(Json::as_str)
+        .unwrap_or("unknown")
+        .to_string();
+    let content = body
+        .pointer("/choices/0/message/content")
+        .and_then(Json::as_str)
+        .unwrap_or("")
+        .to_string();
+    let finish_reason = body
+        .pointer("/choices/0/finish_reason")
+        .and_then(Json::as_str)
+        .map(str::to_string);
+    let usage_value = body.get("usage").unwrap_or(&Json::Null);
+    let usage = Usage {
+        prompt_tokens: usage_value
+            .get("prompt_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0),
+        completion_tokens: usage_value
+            .get("completion_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0),
+        total_tokens: usage_value
+            .get("total_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0),
+        cached_tokens: usage_value
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Json::as_u64)
+            .unwrap_or(0),
+    };
+    Ok(UpstreamResponse {
+        id,
+        model,
+        content,
+        usage,
+        finish_reason,
+    })
+}
+
+/// Deterministic adapter used in tests and local dry runs.
+#[cfg(test)]
+pub struct MockUpstream {
+    pub response: UpstreamResponse,
+}
+
+#[cfg(test)]
+impl Upstream for MockUpstream {
+    fn name(&self) -> &'static str {
+        "mock"
+    }
+
+    fn chat(&self, _request: UpstreamRequest) -> Result<UpstreamResponse> {
+        Ok(self.response.clone())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn parses_openai_compatible_usage() {
+        let body = json!({
+            "id": "chatcmpl-1",
+            "model": "gpt-4o-mini",
+            "choices": [{"message": {"role": "assistant", "content": "hello"}, "finish_reason": "stop"}],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 20,
+                "total_tokens": 120,
+                "prompt_tokens_details": {"cached_tokens": 40}
+            }
+        });
+        let parsed = parse_openai_response(&body).unwrap();
+        assert_eq!(parsed.id, "chatcmpl-1");
+        assert_eq!(parsed.content, "hello");
+        assert_eq!(parsed.usage.prompt_tokens, 100);
+        assert_eq!(parsed.usage.completion_tokens, 20);
+        assert_eq!(parsed.usage.cached_tokens, 40);
+    }
+
+    #[test]
+    fn circuit_breaker_opens_and_resets() {
+        let breaker = CircuitBreaker::default();
+        for _ in 0..3 {
+            breaker.record_failure(3, 60_000);
+        }
+        assert!(breaker.before_call().is_err());
+        breaker.record_success();
+        assert!(breaker.before_call().is_ok());
+    }
+
+    #[test]
+    fn mock_upstream_returns_configured_response() {
+        let upstream = MockUpstream {
+            response: UpstreamResponse {
+                id: "mock-1".into(),
+                model: "mock-model".into(),
+                content: "ok".into(),
+                usage: Usage {
+                    total_tokens: 5,
+                    ..Usage::default()
+                },
+                finish_reason: Some("stop".into()),
+            },
+        };
+        let response = upstream
+            .chat(UpstreamRequest {
+                model: "mock-model".into(),
+                messages: vec![ChatMessage::new("user", "hi")],
+                stream: false,
+                temperature: None,
+                max_tokens: None,
+            })
+            .unwrap();
+        assert_eq!(response.content, "ok");
+    }
+}

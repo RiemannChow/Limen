@@ -8,6 +8,8 @@ use limen_mcp::ToolDescriptor;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+use crate::upstream::UpstreamConfig;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
     #[serde(default)]
@@ -28,6 +30,8 @@ pub struct GatewayConfig {
     pub tools: Vec<ToolDescriptor>,
     #[serde(default = "default_top_k")]
     pub top_k: usize,
+    #[serde(default)]
+    pub upstream: Option<UpstreamConfig>,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -58,6 +62,7 @@ impl Default for GatewayConfig {
             trace_capacity: default_trace_capacity(),
             tools: Vec::new(),
             top_k: default_top_k(),
+            upstream: None,
         }
     }
 }
@@ -86,6 +91,9 @@ impl GatewayConfig {
             if models.is_empty() {
                 return Err(LimenError::InvalidInput("models must not be empty".into()));
             }
+        }
+        if let Some(upstream) = &self.upstream {
+            upstream.validate()?;
         }
         Ok(())
     }

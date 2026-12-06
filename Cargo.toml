@@ -24,6 +24,7 @@ thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
 clap = { version = "4", features = ["derive"] }
+ureq = { version = "2", features = ["json"] }
 
 limen-core = { path = "crates/limen-core" }
 limen-audit = { path = "crates/limen-audit" }

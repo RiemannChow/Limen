@@ -2,6 +2,7 @@
 
 use crate::config::GatewayConfig;
 use crate::metrics::Metrics;
+use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
 use limen_cache::{CacheStore, Router, RoutingRequest};
@@ -21,6 +22,7 @@ pub struct Gateway {
     pub bus: Arc<Bus>,
     pub traces: Arc<TraceService>,
     pub metrics: Arc<Metrics>,
+    pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
     bus_capacity: usize,
 }
@@ -63,6 +65,10 @@ impl Gateway {
             None => Arc::new(Bus::new()),
         };
         let traces = Arc::new(TraceService::new(config.trace_capacity));
+        let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
+            Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
+            None => None,
+        };
         Ok(Self {
             audit,
             router,
@@ -70,6 +76,7 @@ impl Gateway {
             bus,
             traces,
             metrics: Arc::new(Metrics::new()),
+            upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
         })
@@ -212,6 +219,7 @@ impl Gateway {
                 active_tools: Vec::new(),
                 route: None,
                 audit: json!({"verdicts": verdicts}),
+                upstream: None,
             });
         }
 
@@ -272,6 +280,62 @@ impl Gateway {
             span.message = decision.explanation.clone();
             self.traces.record(span.finish(started));
         }
+
+        // Optional upstream proxying. Fail closed when a configured provider
+        // cannot serve the turn; the control-plane decision is not enough on
+        // its own once an upstream is registered.
+        let upstream_response = match (&self.upstream, &route) {
+            (Some(upstream), Some(decision)) => {
+                let user_intent = if request.intent.trim().is_empty() {
+                    "execute the selected tools".to_string()
+                } else {
+                    request.intent.clone()
+                };
+                let call = UpstreamRequest {
+                    model: decision.model_id.clone(),
+                    messages: vec![
+                        ChatMessage::new("system", request.prompt_prefix.clone()),
+                        ChatMessage::new("user", user_intent),
+                    ],
+                    stream: false,
+                    temperature: None,
+                    max_tokens: Some(request.expected_output_tokens),
+                };
+                match upstream.chat(call) {
+                    Ok(response) => {
+                        let value = serde_json::to_value(&response)?;
+                        self.traces.record(
+                            self.span(
+                                &trace_id,
+                                &request,
+                                "upstream.chat",
+                                SpanKind::Gateway,
+                                started,
+                            )
+                            .with_attribute("provider", upstream.name())
+                            .finish(started),
+                        );
+                        Some(value)
+                    }
+                    Err(error) => {
+                        self.traces.record(
+                            self.span(
+                                &trace_id,
+                                &request,
+                                "upstream.chat",
+                                SpanKind::Gateway,
+                                started,
+                            )
+                            .status(SpanStatus::Error)
+                            .with_message(error.to_string().as_str())
+                            .finish(started),
+                        );
+                        return Err(error);
+                    }
+                }
+            }
+            _ => None,
+        };
 
         // A2A delegation into the durable channel.
         let task_id = format!(
@@ -334,6 +398,7 @@ impl Gateway {
             active_tools,
             route,
             audit: json!({"verdicts": verdicts, "backpressure": backpressure}),
+            upstream: upstream_response,
         })
     }
 
