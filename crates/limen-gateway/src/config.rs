@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
 
+use crate::admission::AdmissionConfig;
 use crate::budget::AgentBudget;
 use crate::upstream::UpstreamConfig;
 
@@ -36,6 +37,8 @@ pub struct GatewayConfig {
     pub upstream: Option<UpstreamConfig>,
     #[serde(default)]
     pub budgets: BTreeMap<String, AgentBudget>,
+    #[serde(default)]
+    pub admission: AdmissionConfig,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -68,6 +71,7 @@ impl Default for GatewayConfig {
             top_k: default_top_k(),
             upstream: None,
             budgets: BTreeMap::new(),
+            admission: AdmissionConfig::default(),
         }
     }
 }

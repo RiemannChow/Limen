@@ -1,5 +1,6 @@
 //! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
 
+use crate::admission::AdmissionStats;
 use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
 use crate::metrics::UsageSnapshot;
@@ -121,6 +122,7 @@ pub fn router(state: Shared) -> Router {
         .route("/metrics", get(metrics))
         .route("/v1/usage", get(usage))
         .route("/v1/budgets", get(budgets))
+        .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/invoke", post(invoke))
         .route("/v1/stream/events", post(stream_events))
         .route("/v1/trace", get(trace_query))
@@ -167,6 +169,10 @@ async fn usage(State(state): State<Shared>) -> Json<UsageSnapshot> {
 
 async fn budgets(State(state): State<Shared>) -> Json<JsonValue> {
     Json(json!(state.budgets.snapshot()))
+}
+
+async fn admission_stats(State(state): State<Shared>) -> Json<AdmissionStats> {
+    Json(state.admission.stats())
 }
 
 async fn invoke(

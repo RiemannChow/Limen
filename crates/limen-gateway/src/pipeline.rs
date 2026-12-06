@@ -1,5 +1,6 @@
 //! The end-to-end execution boundary: audit -> tool surface -> route -> bus -> trace.
 
+use crate::admission::{AdmissionController, AdmissionDecision};
 use crate::budget::BudgetLedger;
 use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
@@ -24,6 +25,7 @@ pub struct Gateway {
     pub bus: Arc<Bus>,
     pub traces: Arc<TraceService>,
     pub metrics: Arc<Metrics>,
+    pub admission: AdmissionController,
     pub budgets: Arc<BudgetLedger>,
     pub feedback: Arc<PolicyFeedback>,
     pub upstream: Option<Arc<dyn Upstream>>,
@@ -90,6 +92,7 @@ impl Gateway {
             bus,
             traces,
             metrics: Arc::new(Metrics::new()),
+            admission: AdmissionController::new(config.admission.clone()),
             budgets,
             feedback: Arc::new(PolicyFeedback::new(
                 crate::feedback::FeedbackConfig::default(),
@@ -153,6 +156,31 @@ impl Gateway {
             started
         );
         Metrics::bump(&self.metrics.requests);
+        let idempotency_key = request
+            .labels
+            .get("idempotency_key")
+            .map(|value| value.as_str());
+        let (admission, _permit) = self
+            .admission
+            .admit(&request.agent_id, idempotency_key, 0.0);
+        if admission.decision == AdmissionDecision::Rejected {
+            self.traces.record(
+                self.span(&trace_id, &request, "admission", SpanKind::Gateway, started)
+                    .status(SpanStatus::Denied)
+                    .with_message(admission.reason.as_str())
+                    .finish(started),
+            );
+            return Ok(GatewayResponse {
+                trace_id,
+                task_id: String::new(),
+                decision: "deny".into(),
+                reason: admission.reason.clone(),
+                active_tools: Vec::new(),
+                route: None,
+                audit: json!({"admission": &admission}),
+                upstream: None,
+            });
+        }
         let mut verdicts: Vec<Json> = Vec::new();
         let mut decision = "allow".to_string();
         let mut reason = String::new();
@@ -247,7 +275,7 @@ impl Gateway {
                 reason,
                 active_tools: Vec::new(),
                 route: None,
-                audit: json!({"verdicts": verdicts}),
+                audit: json!({"verdicts": verdicts, "admission": &admission}),
                 upstream: None,
             });
         }
@@ -313,6 +341,28 @@ impl Gateway {
         // Budget gate: reject before any upstream call or delegation.
         if let Some(decision) = &route {
             let cost = decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+            if cost > self.admission.cost_ceiling() {
+                let reason = format!(
+                    "estimated cost ${cost:.6} exceeds admission ceiling ${:.6}",
+                    self.admission.cost_ceiling()
+                );
+                self.traces.record(
+                    self.span(&trace_id, &request, "admission", SpanKind::Gateway, started)
+                        .status(SpanStatus::Denied)
+                        .with_message(reason.as_str())
+                        .finish(started),
+                );
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason,
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"verdicts": verdicts, "admission": &admission}),
+                    upstream: None,
+                });
+            }
             let billable = request
                 .input_tokens
                 .saturating_sub(decision.cached_tokens)
@@ -332,7 +382,7 @@ impl Gateway {
                     reason: error.to_string(),
                     active_tools: Vec::new(),
                     route: None,
-                    audit: json!({"verdicts": verdicts}),
+                    audit: json!({"verdicts": verdicts, "admission": &admission}),
                     upstream: None,
                 });
             }
@@ -471,7 +521,11 @@ impl Gateway {
             reason,
             active_tools,
             route,
-            audit: json!({"verdicts": verdicts, "backpressure": backpressure}),
+            audit: json!({
+                "verdicts": verdicts,
+                "admission": &admission,
+                "backpressure": backpressure
+            }),
             upstream: upstream_response,
         })
     }
