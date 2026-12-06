@@ -70,7 +70,7 @@ pub struct AuditReport {
 
 pub struct AuditEngine {
     graph: ToolGraph,
-    policy: Policy,
+    policy: Mutex<Policy>,
     sessions: Mutex<BTreeMap<String, SessionState>>,
 }
 
@@ -84,7 +84,7 @@ impl AuditEngine {
     pub fn new(graph: ToolGraph, policy: Policy) -> Self {
         Self {
             graph,
-            policy,
+            policy: Mutex::new(policy),
             sessions: Mutex::new(BTreeMap::new()),
         }
     }
@@ -97,16 +97,26 @@ impl AuditEngine {
         &self.graph
     }
 
-    pub fn policy(&self) -> &Policy {
-        &self.policy
+    pub fn policy(&self) -> Policy {
+        self.policy
+            .lock()
+            .map(|policy| policy.clone())
+            .unwrap_or_else(|_| Policy::default())
+    }
+
+    /// Replace the live policy. Used by guarded feedback loops and replay gates.
+    pub fn apply_policy(&self, next: Policy) {
+        if let Ok(mut current) = self.policy.lock() {
+            *current = next;
+        }
     }
 
     fn fresh_session(&self) -> SessionState {
+        let policy = self.policy();
         SessionState {
-            facts: self.policy.initial_facts.iter().cloned().collect(),
+            facts: policy.initial_facts.iter().cloned().collect(),
             history: Vec::new(),
-            belief: self
-                .policy
+            belief: policy
                 .hidden_states
                 .iter()
                 .map(|h| (h.name.clone(), h.prior))
@@ -132,10 +142,11 @@ impl AuditEngine {
     /// Facts that are certain plus facts revealed by sufficiently probable
     /// hidden states (the BPOMDP belief-to-state projection).
     fn effective_facts(&self, session: &SessionState) -> Facts {
+        let policy = self.policy();
         let mut facts = session.facts.clone();
-        for hidden in &self.policy.hidden_states {
+        for hidden in &policy.hidden_states {
             let belief = session.belief.get(&hidden.name).copied().unwrap_or(0.0);
-            if belief >= self.policy.taint_threshold {
+            if belief >= policy.taint_threshold {
                 for fact in &hidden.reveals {
                     facts.insert(fact.clone());
                 }
@@ -153,6 +164,7 @@ impl AuditEngine {
         call: &ToolCall,
         observation: Option<bool>,
     ) -> Result<Verdict> {
+        let policy = self.policy();
         let mut sessions = self
             .sessions
             .lock()
@@ -162,7 +174,7 @@ impl AuditEngine {
             .unwrap_or_else(|| self.fresh_session());
 
         // 1. Unconditional policy denials.
-        if self.policy.denied_tools.contains(&call.tool) {
+        if policy.denied_tools.contains(&call.tool) {
             session.history.push(format!("deny:{}", call.tool));
             sessions.insert(session_id.to_string(), session);
             return Ok(Verdict::Deny {
@@ -187,7 +199,7 @@ impl AuditEngine {
 
         // 2. Bayesian update of latent state from the tool observation.
         let mut revealed: Vec<String> = Vec::new();
-        for hidden in &self.policy.hidden_states {
+        for hidden in &policy.hidden_states {
             let mut belief = session
                 .belief
                 .get(&hidden.name)
@@ -198,12 +210,12 @@ impl AuditEngine {
             }
             if let (Some(positive), Some(model)) = (
                 observation,
-                self.policy.observation_for(&call.tool, &hidden.name),
+                policy.observation_for(&call.tool, &hidden.name),
             ) {
                 belief = model.update(belief, positive);
             }
             session.belief.insert(hidden.name.clone(), belief);
-            if belief >= self.policy.taint_threshold {
+            if belief >= policy.taint_threshold {
                 revealed.extend(hidden.reveals.iter().cloned());
             }
         }
@@ -230,7 +242,7 @@ impl AuditEngine {
         };
 
         // 4. Invariant check on the immediate next state.
-        if let Some(invariant) = self.policy.first_invariant_violated(&proposed) {
+        if let Some(invariant) = policy.first_invariant_violated(&proposed) {
             session.history.push(format!("deny:{}", call.tool));
             sessions.insert(session_id.to_string(), session);
             return Ok(Verdict::Deny {
@@ -245,7 +257,7 @@ impl AuditEngine {
 
         // 5. Bounded reachability: deny the enabling step, not just the sink.
         if let Some((invariant, suffix)) =
-            reachable_violation(&self.graph, &self.policy, &proposed, Some(&call.tool))
+            reachable_violation(&self.graph, &policy, &proposed, Some(&call.tool))
         {
             let mut path = vec![call.tool.clone()];
             path.extend(suffix);
@@ -254,7 +266,7 @@ impl AuditEngine {
             return Ok(Verdict::Deny {
                 reason: format!(
                     "call `{}` enables a path to forbidden state `{}` within {} steps",
-                    call.tool, invariant, self.policy.lookahead
+                    call.tool, invariant, policy.lookahead
                 ),
                 invariant,
                 path,
@@ -262,11 +274,11 @@ impl AuditEngine {
         }
 
         // 6. Approval gate: the state is safe but the tool is high privilege.
-        if self.policy.approval_tools.contains(&call.tool) {
+        if policy.approval_tools.contains(&call.tool) {
             let hidden: Vec<String> = session
                 .belief
                 .iter()
-                .filter(|(_, belief)| **belief >= self.policy.taint_threshold)
+                .filter(|(_, belief)| **belief >= policy.taint_threshold)
                 .map(|(name, _)| name.clone())
                 .collect();
             session.escalations.push(call.tool.clone());

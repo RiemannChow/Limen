@@ -3,6 +3,7 @@
 mod budget;
 mod config;
 mod console;
+mod feedback;
 mod metrics;
 mod pipeline;
 mod server;

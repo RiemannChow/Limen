@@ -2,6 +2,7 @@
 
 use crate::budget::BudgetLedger;
 use crate::config::GatewayConfig;
+use crate::feedback::PolicyFeedback;
 use crate::metrics::Metrics;
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
@@ -24,6 +25,7 @@ pub struct Gateway {
     pub traces: Arc<TraceService>,
     pub metrics: Arc<Metrics>,
     pub budgets: Arc<BudgetLedger>,
+    pub feedback: Arc<PolicyFeedback>,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
     bus_capacity: usize,
@@ -89,6 +91,9 @@ impl Gateway {
             traces,
             metrics: Arc::new(Metrics::new()),
             budgets,
+            feedback: Arc::new(PolicyFeedback::new(
+                crate::feedback::FeedbackConfig::default(),
+            )),
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
@@ -109,9 +114,8 @@ impl Gateway {
         if suspicious.iter().any(|marker| text.contains(marker)) {
             return Some(true);
         }
-        if self
-            .audit
-            .policy()
+        let policy = self.audit.policy();
+        if policy
             .observations
             .iter()
             .any(|model| model.tool == call.tool)
