@@ -752,7 +752,7 @@ mod tests {
             .await
             .unwrap();
         let html = String::from_utf8(body.to_vec()).unwrap();
-        assert!(html.contains("Limen 控制台"));
+        assert!(html.contains("Limen · Agent 流量执行边界"));
         assert!(html.contains("/v1/invoke"));
     }
 
