@@ -3,6 +3,7 @@
 
 use limen_audit::Policy;
 use limen_cache::ModelSpec;
+use limen_core::identity::{DEFAULT_AUDIENCE, DEFAULT_MAX_DELEGATION_DEPTH};
 use limen_core::{LimenError, Result};
 use limen_mcp::ToolDescriptor;
 use serde::{Deserialize, Serialize};
@@ -12,6 +13,43 @@ use std::path::Path;
 use crate::admission::AdmissionConfig;
 use crate::budget::AgentBudget;
 use crate::upstream::UpstreamConfig;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IdentityConfig {
+    #[serde(default)]
+    pub require_identity: bool,
+    #[serde(default = "default_identity_secret")]
+    pub secret: String,
+    #[serde(default = "default_identity_audience")]
+    pub audience: String,
+    #[serde(default = "default_max_delegation_depth")]
+    pub max_delegation_depth: usize,
+    /// Development-only card issuance endpoint.
+    #[serde(default)]
+    pub allow_dev_signing: bool,
+}
+
+fn default_identity_secret() -> String {
+    "limen-development-secret".to_string()
+}
+fn default_identity_audience() -> String {
+    DEFAULT_AUDIENCE.to_string()
+}
+fn default_max_delegation_depth() -> usize {
+    DEFAULT_MAX_DELEGATION_DEPTH
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            require_identity: false,
+            secret: default_identity_secret(),
+            audience: default_identity_audience(),
+            max_delegation_depth: default_max_delegation_depth(),
+            allow_dev_signing: false,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
@@ -39,6 +77,8 @@ pub struct GatewayConfig {
     pub budgets: BTreeMap<String, AgentBudget>,
     #[serde(default)]
     pub admission: AdmissionConfig,
+    #[serde(default)]
+    pub identity: IdentityConfig,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -72,6 +112,7 @@ impl Default for GatewayConfig {
             upstream: None,
             budgets: BTreeMap::new(),
             admission: AdmissionConfig::default(),
+            identity: IdentityConfig::default(),
         }
     }
 }
@@ -103,6 +144,16 @@ impl GatewayConfig {
         }
         if let Some(upstream) = &self.upstream {
             upstream.validate()?;
+        }
+        if self.identity.secret.is_empty() || self.identity.audience.is_empty() {
+            return Err(LimenError::InvalidInput(
+                "identity secret and audience must not be empty".into(),
+            ));
+        }
+        if self.identity.max_delegation_depth == 0 {
+            return Err(LimenError::InvalidInput(
+                "max_delegation_depth must be > 0".into(),
+            ));
         }
         Ok(())
     }

@@ -16,7 +16,8 @@ use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
 use limen_bus::{Message, MessageKind, SendOutcome, Task};
 use limen_cache::{simulate, KvPin, KvRegistryStats, SimConfig, SimulationReport};
 use limen_core::{
-    now_ms, short_hash, AgentRequest, GatewayResponse, Json as JsonValue, LimenError,
+    now_ms, short_hash, AgentRequest, Delegation, GatewayResponse, Json as JsonValue, LimenError,
+    UnsignedAgentCard, VerifiedIdentity,
 };
 use limen_trace::{LearningReport, Span, SpanKind, TraceQuery};
 use serde::Deserialize;
@@ -54,6 +55,8 @@ pub struct ChatCompletionRequest {
     pub stream: bool,
     #[serde(default)]
     pub max_tokens: Option<u64>,
+    #[serde(default)]
+    pub identity: Option<limen_core::Delegation>,
 }
 
 fn default_chat_model() -> String {
@@ -152,6 +155,9 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
+        .route("/v1/identity/config", get(identity_config))
+        .route("/v1/identity/verify", post(identity_verify))
+        .route("/v1/identity/agent-cards", post(identity_sign))
         .route("/v1/invoke", post(invoke))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/stream/events", post(stream_events))
@@ -251,6 +257,7 @@ async fn chat_completions(
         expected_output_tokens: request.max_tokens.unwrap_or(512),
         deadline_ms: 4_000,
         labels: std::collections::BTreeMap::new(),
+        identity: request.identity.clone(),
     };
     let response = state.invoke(agent_request)?;
     let upstream = response.upstream.as_ref();
@@ -288,6 +295,32 @@ async fn chat_completions(
             "stream_accepted": request.stream
         }
     })))
+}
+
+async fn identity_config(State(state): State<Shared>) -> Json<JsonValue> {
+    Json(json!({
+        "require_identity": state.identity.requires_identity(),
+        "audience": state.identity.audience(),
+        "max_delegation_depth": state.identity.max_depth(),
+        "allow_dev_signing": state.allow_dev_signing,
+    }))
+}
+
+async fn identity_verify(
+    State(state): State<Shared>,
+    Json(delegation): Json<Delegation>,
+) -> ApiResult<Json<VerifiedIdentity>> {
+    Ok(Json(state.identity.verify(&delegation)?))
+}
+
+async fn identity_sign(
+    State(state): State<Shared>,
+    Json(claims): Json<UnsignedAgentCard>,
+) -> ApiResult<Json<JsonValue>> {
+    if !state.allow_dev_signing {
+        return Err(LimenError::Denied("development signing is disabled".into()).into());
+    }
+    Ok(Json(json!(state.identity.issue(claims))))
 }
 
 async fn stream_events(
@@ -662,5 +695,69 @@ mod tests {
         assert_eq!(json["output_tokens"], 256);
         assert_eq!(json["requests_with_usage"], 1);
         assert!(!json["by_model"].as_object().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn identity_endpoints_sign_and_verify_cards() {
+        let mut config = GatewayConfig::default();
+        config.identity.allow_dev_signing = true;
+        let state = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(state);
+        let claims = json!({
+            "issuer": "human:alice",
+            "subject": "agent:planner",
+            "audience": "limen",
+            "tenant": "acme",
+            "expires_at_ms": (now_ms() + 60_000) as u64,
+            "scopes": ["tool:read"]
+        });
+        let signed = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/identity/agent-cards")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(claims.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let signed_status = signed.status();
+        let body = axum::body::to_bytes(signed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            signed_status,
+            StatusCode::OK,
+            "body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let card: JsonValue = serde_json::from_slice(&body).unwrap();
+        let delegation = json!({"cards": [card]});
+        let verified = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/identity/verify")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(delegation.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let verified_status = verified.status();
+        let body = axum::body::to_bytes(verified.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            verified_status,
+            StatusCode::OK,
+            "body: {}",
+            String::from_utf8_lossy(&body)
+        );
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["principal"], "agent:planner");
+        assert_eq!(json["tenant"], "acme");
     }
 }

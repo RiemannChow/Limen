@@ -10,8 +10,8 @@ use limen_audit::{AuditEngine, ToolGraph, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
 use limen_cache::{CacheStore, KvCompatibility, KvRegistry, Router, RoutingRequest};
 use limen_core::{
-    now_ms, short_hash, AgentRequest, GatewayResponse, Json, LimenModule, Result, RouteDecision,
-    ToolCall,
+    now_ms, short_hash, AgentRequest, GatewayResponse, IdentityAuthority, Json, LimenModule,
+    Result, RouteDecision, ToolCall,
 };
 use limen_mcp::{EchoExecutor, ToolDescriptor, ToolRegistry};
 use limen_trace::{Span, SpanKind, SpanStatus, TraceService};
@@ -29,6 +29,8 @@ pub struct Gateway {
     pub admission: AdmissionController,
     pub budgets: Arc<BudgetLedger>,
     pub feedback: Arc<PolicyFeedback>,
+    pub identity: Arc<IdentityAuthority>,
+    pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
     bus_capacity: usize,
@@ -109,6 +111,13 @@ impl Gateway {
             feedback: Arc::new(PolicyFeedback::new(
                 crate::feedback::FeedbackConfig::default(),
             )),
+            identity: Arc::new(IdentityAuthority::new(
+                config.identity.secret.as_bytes(),
+                config.identity.audience.clone(),
+                config.identity.max_delegation_depth,
+                config.identity.require_identity,
+            )),
+            allow_dev_signing: config.identity.allow_dev_signing,
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
@@ -160,7 +169,7 @@ impl Gateway {
 
     /// Process one agent turn. The first denial/escalation short-circuits the
     /// pipeline: no model call, no delegation, no side effects.
-    pub fn invoke(&self, request: AgentRequest) -> Result<GatewayResponse> {
+    pub fn invoke(&self, mut request: AgentRequest) -> Result<GatewayResponse> {
         let started = now_ms();
         let trace_id = format!(
             "tr-{}-{}",
@@ -168,6 +177,41 @@ impl Gateway {
             started
         );
         Metrics::bump(&self.metrics.requests);
+        let verified_identity = match &request.identity {
+            Some(delegation) => match self.identity.verify(delegation) {
+                Ok(verified) => Some(verified),
+                Err(error) => {
+                    return Ok(GatewayResponse {
+                        trace_id,
+                        task_id: String::new(),
+                        decision: "deny".into(),
+                        reason: format!("identity verification failed: {error}"),
+                        active_tools: Vec::new(),
+                        route: None,
+                        audit: json!({"identity": "denied"}),
+                        upstream: None,
+                    });
+                }
+            },
+            None if self.identity.requires_identity() => {
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason: "verified identity is required".into(),
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"identity": "missing"}),
+                    upstream: None,
+                });
+            }
+            None => None,
+        };
+        if let Some(identity) = &verified_identity {
+            // Every downstream boundary (budget, admission, bus, trace) binds
+            // to the verified principal rather than the caller-supplied string.
+            request.agent_id = identity.principal.clone();
+        }
         let idempotency_key = request
             .labels
             .get("idempotency_key")
@@ -536,7 +580,8 @@ impl Gateway {
             audit: json!({
                 "verdicts": verdicts,
                 "admission": &admission,
-                "backpressure": backpressure
+                "backpressure": backpressure,
+                "identity": verified_identity
             }),
             upstream: upstream_response,
         })
@@ -565,6 +610,7 @@ mod tests {
             expected_output_tokens: 256,
             deadline_ms: 4000,
             labels: Default::default(),
+            identity: None,
         }
     }
 
@@ -601,6 +647,65 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn rejects_requests_without_a_verified_identity_when_required() {
+        let mut config = GatewayConfig::default();
+        config.identity.require_identity = true;
+        let gateway = Gateway::new(&config).unwrap();
+        let response = gateway.invoke(request(Vec::new(), "weather")).unwrap();
+        assert_eq!(response.decision, "deny");
+        assert!(response.reason.contains("identity is required"));
+    }
+
+    #[test]
+    fn binds_budget_and_decisions_to_the_verified_principal() {
+        use limen_core::identity::{UnsignedAgentCard, DEFAULT_AUDIENCE};
+        use limen_core::{Delegation, IdentityAuthority};
+
+        let mut config = GatewayConfig::default();
+        config.identity.require_identity = true;
+        config.budgets.insert(
+            "agent:worker".into(),
+            crate::budget::AgentBudget {
+                max_tokens: 100,
+                max_cost_usd: 1.0,
+            },
+        );
+        let authority = IdentityAuthority::new(
+            config.identity.secret.as_bytes(),
+            config.identity.audience.clone(),
+            config.identity.max_delegation_depth,
+            true,
+        );
+        let card = authority.issue(UnsignedAgentCard {
+            issuer: "human:alice".into(),
+            subject: "agent:worker".into(),
+            audience: DEFAULT_AUDIENCE.into(),
+            tenant: "acme".into(),
+            expires_at_ms: (now_ms() + 60_000) as u64,
+            scopes: vec!["tool:read".into()],
+        });
+        let mut signed = request(Vec::new(), "weather");
+        signed.identity = Some(Delegation {
+            cards: vec![card.clone()],
+        });
+        let gateway = Gateway::new(&config).unwrap();
+        let response = gateway.invoke(signed).unwrap();
+        assert_eq!(response.decision, "deny");
+        assert!(response
+            .reason
+            .contains("budget exceeded for agent `agent:worker`"));
+
+        config.budgets.clear();
+        let gateway = Gateway::new(&config).unwrap();
+        let mut signed = request(Vec::new(), "weather");
+        signed.identity = Some(Delegation { cards: vec![card] });
+        let response = gateway.invoke(signed).unwrap();
+        assert_eq!(response.decision, "allow");
+        assert_eq!(response.audit["identity"]["principal"], "agent:worker");
+        assert_eq!(response.audit["identity"]["tenant"], "acme");
     }
 
     #[test]
