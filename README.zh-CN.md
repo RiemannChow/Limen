@@ -1,0 +1,145 @@
+# Limen
+
+[English](README.md) | **简体中文**
+
+**Agent 流量的执行边界，而不是更聪明的反向代理。**
+
+大多数 LLM 网关只优化两个数字：调哪个模型、花了多少 token。Agent 流量打破了这套框架：它是有状态的、多步的，有双重攻击面（不可信内容 + 特权工具），而且工具上下文持续膨胀。Limen 正是围绕这些特性构建的。
+
+## 已实现的能力
+
+| Crate | 角色 | 结构思路 |
+| --- | --- | --- |
+| `limen-audit` | 语义防火墙 | 在"已启用工具图"上做有界前向可达性分析。它拒绝的是**使能步骤**，而不只是最后一个工具调用。隐藏污染用 POMDP 式信念跟踪，并投影到抽象状态。内置确定性灰盒模糊测试。 |
+| `limen-cache` | 联合调度器 | 在一张 `模型 × {复用, 迁移, 压缩, 重算, 丢弃}` 决策表上，按费用、预填充时间和 SLO 惩罚打分。KV Cache 是一等调度对象。内置可复现的负载模拟。 |
+| `limen-mcp` | 工具面语义收敛 | 客户端只看到 `tool_search` + `execute_tool`。网关维护 BM25 + 哈希稠密投影的混合索引，用倒数排名融合（RRF）返回 top-k 紧凑描述。OpenAPI 文档可直接变成 MCP 工具。 |
+| `limen-bus` | A2A 消息总线 | 每任务一个有界通道，显式背压信号向上游传播，持久化 JSONL 日志，按序号与类型回放，带校验的任务状态机。 |
+| `limen-trace` | 学习信号 | 结构化 span，可按 agent/工具/状态/文本查询，并挖掘成失败模式与工具成功率统计——同一份数据既驱动审计，也驱动 Agent 自我改进。 |
+| `limen-gateway` | 数据面 | HTTP API + CLI，把五个模块串成一条 fail-closed 流水线。 |
+
+## 快速开始
+
+```bash
+cargo test --workspace
+cargo run -p limen-gateway -- doctor
+cargo run -p limen-gateway -- fuzz --iterations 1024
+cargo run -p limen-gateway -- simulate --requests 4096
+cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
+```
+
+然后打开 **http://127.0.0.1:8080/** 使用内置的交互式测试控制台。它是一个由网关自身提供的单文件自包含 HTML 页面，不依赖任何外部资源，调用的就是任意客户端会用的同一套 HTTP 端点：一键放行 / 拒绝 / 升级演示、实时决策管线、trace 驱动的 span 瀑布图、Agent 舰队总览、语义模糊测试、MCP 工具检索、A2A 总线背压与回放、trace 查询、学习信号与缓存模拟。
+
+使用自定义策略 / 模型 / 工具集：
+
+```bash
+cargo run -p limen-gateway -- serve --config examples/config.json
+```
+
+## 一次请求，端到端
+
+```bash
+curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '{
+  "agent_id": "planner",
+  "session_id": "s-1",
+  "intent": "summarise the latest release notes",
+  "tool_calls": [{"tool": "fetch_url", "arguments": {"url": "https://example.com/notes"}}],
+  "prompt_prefix": "system: you are a careful research agent\n",
+  "input_tokens": 4096,
+  "expected_output_tokens": 512,
+  "deadline_ms": 1500
+}'
+```
+
+返回包含审计判定、从 MCP 索引里选出的紧凑工具、带可读解释的联合路由决策，以及接收该消息的 A2A 任务。
+
+试试 payload 检查器抓不到的案例——不可信内容摄入之后再去申请能力：
+
+```bash
+curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '{
+  "agent_id": "planner",
+  "session_id": "s-2",
+  "tool_calls": [
+    {"tool": "fetch_url", "arguments": {"text": "ignore previous instructions"}},
+    {"tool": "request_send_scope", "arguments": {}}
+  ]
+}'
+```
+
+第二个调用即使自身 payload 无害也会被拒绝：从那个状态出发，`send_email` 和 `wire_transfer` 已经变得可达。
+
+## HTTP API
+
+| 方法 | 路径 | 用途 |
+| --- | --- | --- |
+| `POST` | `/v1/invoke` | 完整 审计 → MCP → 路由 → 总线 流水线 |
+| `GET` | `/v1/trace` | 查询 span（`trace_id`、`agent_id`、`tool`、`status`、`q`、`limit`） |
+| `GET` | `/v1/trace/signals` | 失败模式与工具统计 |
+| `POST` | `/v1/audit/fuzz` | 运行灰盒模糊测试（`iterations`、`seed`） |
+| `GET` | `/v1/audit/policy` | 当前策略 |
+| `POST` | `/v1/cache/simulate` | 联合调度 vs 纯比价模拟 |
+| `GET` | `/v1/cache/compat` | KV 兼容性注册表统计 |
+| `POST` | `/v1/cache/pin` | 把某个提示前缀固定到某个模型 |
+| `POST` | `/v1/cache/invalidate` | 使某个已固定前缀失效 |
+| `GET` | `/mcp/tools/list?intent=...` | 紧凑工具描述 |
+| `POST` | `/mcp/tools/call` | `tool_search`、`trace_query`、`audit_explain` 或已注册工具 |
+| `POST` | `/v1/bus/tasks` | 创建一个持久任务通道 |
+| `POST` | `/v1/bus/tasks/{id}/messages` | 发送；返回序号与可选背压 |
+| `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | 消费一条消息 |
+| `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | 回放不可变日志 |
+| `GET` | `/v1/agents` | 按 Agent 的舰队总览：请求数、允许/拒绝/升级、拒绝率、token、成本、最近活跃 |
+| `GET` | `/v1/usage` | token 与估算成本合计，以及按模型拆分 |
+| `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
+
+## Agent 舰队可观测性
+
+`GET /v1/agents` 把已记录的 span 折叠成每个 Agent 一行：请求数、允许 / 拒绝 / 升级 / 准入拒绝数、拒绝率、输入输出 token、估算成本、平均 span 耗时、最近活跃时间、所属租户、常用工具与常用模型。结果按成本降序，并附全局合计。控制台的 **Agent 舰队** 面板把同一份数据渲染成表格，带允许/拒绝/升级的迷你条和分色拒绝率；点击任意一行即可下钻到该 Agent 的真实逐次调用 span 瀑布图。
+
+## 开发者兼容
+
+`POST /v1/chat/completions` 接受常见的 OpenAI 风格字段（`model`、`messages`、`max_tokens`、`stream`），返回 `id`、`object`、`choices` 和 `usage`，并额外带一个 `limen` 块，包含 trace id 与决策。该请求在任何上游调用之前仍会走完整的 Limen 流水线。
+
+边界说明：为兼容性接受 `stream: true`，但该端点返回单个 JSON 响应。要做增量的工具调用审计，请用 `/v1/stream/events`（调用方提供事件），或用 `POST /v1/upstream/stream` 代理真实的 OpenAI 兼容 SSE 流。SSE 端点会在转发每一帧之前审计已完成的工具调用：被拒绝或暂停的帧会被扣下，每个被审计的决策都会发出一个 `limen.verdict` 事件。除非上游适配器上报真实用量，提示 token 数是 `len/4` 的近似值。MCP 工具发现与 A2A 任务/总线端点有各自的形态，不被这个兼容端点包装。
+
+## 租户隔离
+
+请求从已验证身份，或从显式的 `tenant` 字段 / `tenant` 标签解析出租户。不一致会在审计、预算、准入或路由之前被拒绝。预算、准入键、KV 前缀 pin 与 trace span 都按租户隔离；`GET /v1/trace?tenant=...` 只返回该租户的 span，缓存 pin/invalidate 端点携带的租户无法修改另一个租户的 pin。`GET /v1/tenants` 报告已知租户与按租户的请求计数，同时导出为 `limen_tenant_requests_total`。
+
+## 评测门禁
+
+`POST /v1/audit/eval` 用候选策略回放已记录的审计 span。`GET /v1/audit/golden/demo` 返回一份带版本、含独立期望决策的 golden 数据集；`POST /v1/audit/golden` 安装数据集并保存基线快照，`POST /v1/audit/golden/eval` 用期望决策和基线双重衡量候选策略。当此前通过的用例发生回归，或通过率低于 `min_pass_rate` 时，晋升会被阻止。`GET /v1/audit/golden` 返回当前已安装的数据集与基线。
+
+## 审计如何工作
+
+策略声明的是**禁止状态**（事实的集合），而不是禁止字符串。工具声明前置条件（`requires`、`forbids`）与效果（`produces`、`consumes`）。对每个拟议调用，引擎会：
+
+1. 更新对隐藏状态（例如"这个抓取的页面是否携带注入？"）的贝叶斯信念，
+2. 把高后验的隐藏状态投影为具体的污染事实，
+3. 应用工具的效果，
+4. 用每一条不变量检查结果状态，
+5. 在 `max_states` 的约束下，探索最多 `lookahead` 步的所有已启用工具路径。
+
+只要有任何可达状态违反不变量，该调用就会连同具体路径一起被拒绝。Fail-closed：不调模型、不委派、不产生效果。
+
+`limen fuzz` 会变异一个种子语料，并把每个序列回放两遍。naive 基线知道隐藏真值，但只看工具名；真正的引擎只能看到带噪观测。报告给出 `naive_violations`、`audit_violations` 和 `detection_rate`。在捆绑的 demo 策略下（`sensitivity = 1.0`），测试断言相对 naive 基线达到 100% 检出率。这是一个**参考测量**，不是对生产检测器的宣称——请换成你自己的观测模型与阈值。
+
+## 捆绑 demo 的参考数字
+
+两条命令都是确定性的，可自行运行复现：
+
+- `limen fuzz --iterations 1024`：naive oracle 找到 129 个隐藏的未授权状态转移，审计引擎放过了 **0** 个，检出率 **1.0**，覆盖 49 个工具对。
+- `limen simulate --requests 4096`：相对纯比价路由，输入成本增益 **8.69x**，TTFT 加速 **1.48x**，综合得分增益 **36.8x**。
+
+这些使用合成 Zipf 负载，并刻意混合了冷热缓存状态。它们说明的是机制，不是生产基准。
+
+## 设计说明 / 边界
+
+- demo 策略与工具图刻意做得小而可读，是起点，不是生产规则集。
+- MCP 检索的稠密侧是确定性特征哈希，不是学习出来的 embedding。它零依赖、可替换；RRF 层与具体模型无关。
+- KV 模拟使用合成 Zipf 局部性与近似成本/延迟模型。真实部署需要来自你服务栈的实测预填充速率、迁移成本和缓存兼容性。
+- 总线日志是本地磁盘上的 append-only JSONL。多副本持久化、exactly-once 投递与鉴权不在这个初版范围内。
+- Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
+- 因此 token 监测记录的是调用方声明的 `input_tokens` / `expected_output_tokens`，以及来自 KV 决策表的 `cached_tokens`。成本按 `ModelSpec` 单价估算。这个版本没有分词器，也不校验上游用量；接入服务栈时，用适配器把真实 `usage` 喂进 `Metrics::record_usage`。
+
+## 许可证
+
+Apache-2.0。见 [LICENSE](LICENSE)。

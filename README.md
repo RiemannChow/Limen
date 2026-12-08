@@ -1,10 +1,10 @@
 # Limen
 
+**English** | [简体中文](README.zh-CN.md)
+
 **An execution boundary for agent traffic, not a smarter reverse proxy.**
 
 Most LLM gateways optimise two numbers: which model to call and how many tokens it cost. Agent traffic breaks that frame. It is stateful, multi-step, has a double attack surface (untrusted content + privileged tools), and its tool context keeps growing. Limen is built around those properties.
-
-> 中文速览：Limen 把 LLM 网关重新定义为 **Agent 流量的执行边界与语义控制面**。它不是“转发 + 计量”，而是在网关侧做五件事：多步工具调用的状态机审计、KV Cache 与模型路由联合决策、MCP 工具面语义收敛、A2A 消息总线背压与回放、可查询 trace 与学习信号。
 
 ## What is implemented
 
@@ -27,7 +27,7 @@ cargo run -p limen-gateway -- simulate --requests 4096
 cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
 ```
 
-Then open **http://127.0.0.1:8080/** for the built-in interactive test console. It is a single self-contained HTML page served by the gateway with no external assets, and it exercises the same HTTP endpoints as any client: invoke (allow / deny / escalation presets), semantic fuzzing, MCP tool search, A2A bus backpressure and replay, trace queries, learning signals and cache simulation.
+Then open **http://127.0.0.1:8080/** for the built-in interactive test console. It is a single self-contained HTML page served by the gateway with no external assets, and it exercises the same HTTP endpoints as any client: one-click allow / deny / escalation demos, a live decision pipeline, a trace-driven span waterfall, the agent fleet overview, semantic fuzzing, MCP tool search, A2A bus backpressure and replay, trace queries, learning signals and cache simulation.
 
 With a custom policy/model/tool set:
 
@@ -86,8 +86,13 @@ The second call is denied even though its own payload is harmless: from that sta
 | `POST` | `/v1/bus/tasks/{id}/messages` | Send; returns sequence + optional backpressure |
 | `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | Consume one message |
 | `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | Replay the immutable log |
+| `GET` | `/v1/agents` | Per-agent fleet overview: requests, allow/deny/escalate, denial rate, tokens, cost, last active |
 | `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
+
+## Fleet observability
+
+`GET /v1/agents` folds recorded spans into one row per agent: request count, allow / deny / escalate / admission-rejected counts, denial rate, tokens in/out, estimated cost, average span duration, last-active time, tenants, top tool and top model. Rows are sorted by cost and come with fleet totals. The console's **Agent fleet** panel renders the same data as a table with an allow/deny/escalate mini-bar and a colour-coded denial rate; clicking a row drills into that agent's real per-call span waterfall.
 
 ## Developer compatibility
 
@@ -132,7 +137,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
 - The bus journal is append-only JSONL on local disk. Multi-replica durability, exactly-once delivery and auth are outside this first version.
-- Limen does not proxy an upstream model yet: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials.
+- Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
 - Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
 
 ## License
