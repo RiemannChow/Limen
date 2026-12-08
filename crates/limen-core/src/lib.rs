@@ -9,6 +9,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub mod identity;
+
+pub use identity::{AgentCard, Delegation, IdentityAuthority, UnsignedAgentCard, VerifiedIdentity};
+
 /// JSON value alias used across module boundaries.
 pub type Json = serde_json::Value;
 
@@ -143,6 +147,10 @@ pub struct AgentRequest {
     pub deadline_ms: u64,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Verified workload identity. When absent the gateway falls back to the
+    /// trusted `agent_id` string unless identity is required by config.
+    #[serde(default)]
+    pub identity: Option<Delegation>,
 }
 
 fn default_input_tokens() -> u64 {
