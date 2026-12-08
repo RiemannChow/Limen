@@ -10,9 +10,10 @@ use crate::pipeline::Gateway;
 use crate::sse::SseAuditor;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
 use crate::upstream::{ChatMessage, UpstreamRequest};
-use axum::extract::{DefaultBodyLimit, Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
+use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -30,8 +31,10 @@ use serde::Deserialize;
 use serde_json::json;
 use std::convert::Infallible;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Instant;
 use tower::limit::ConcurrencyLimitLayer;
 
 type Shared = Arc<Gateway>;
@@ -234,7 +237,64 @@ pub fn router(state: Shared) -> Router {
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         .merge(protected)
+        // Outermost so the timing covers auth and rate-limit rejections too.
+        .layer(middleware::from_fn_with_state(state.clone(), access_log))
         .with_state(state)
+}
+
+static REQUEST_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// One access-log line per request, plus request-id propagation.
+///
+/// The id is taken from an inbound `x-request-id` when present so a caller or a
+/// fronting proxy can stitch its logs to ours, and generated otherwise. It is
+/// echoed on the response either way, which makes a single bad request
+/// greppable end to end.
+///
+/// Public paths (liveness, readiness, metrics, console shell) log at debug: a
+/// probe every few seconds is noise at the default level, not signal.
+async fn access_log(State(state): State<Shared>, request: Request, next: Next) -> Response {
+    let started = Instant::now();
+    let request_id = request
+        .headers()
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty() && value.len() <= 128)
+        .unwrap_or_else(|| {
+            format!(
+                "{:x}-{:x}",
+                now_ms(),
+                REQUEST_SEQ.fetch_add(1, Ordering::Relaxed)
+            )
+        });
+    let method = request.method().clone();
+    let path = request.uri().path().to_string();
+    let probe = state.security.is_public(&path);
+
+    let mut response = next.run(request).await;
+    let status = response.status().as_u16();
+    let duration_ms = started.elapsed().as_millis() as u64;
+
+    if let Ok(value) = HeaderValue::from_str(&request_id) {
+        response.headers_mut().insert("x-request-id", value);
+    }
+    crate::logging::event(
+        if probe {
+            crate::logging::Level::Debug
+        } else {
+            crate::logging::Level::Info
+        },
+        "http.request",
+        json!({
+            "request_id": request_id,
+            "method": method.as_str(),
+            "path": path,
+            "status": status,
+            "duration_ms": duration_ms,
+        }),
+    );
+    response
 }
 
 fn protected_routes() -> Router<Shared> {
@@ -873,6 +933,75 @@ mod tests {
             let response = app.oneshot(get_req(uri)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri} should be public");
         }
+    }
+
+    #[tokio::test]
+    async fn access_log_propagates_an_inbound_request_id() {
+        let app = router_with(GatewayConfig::default());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .header("x-request-id", "trace-from-the-proxy-42")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("x-request-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("trace-from-the-proxy-42")
+        );
+    }
+
+    #[tokio::test]
+    async fn access_log_generates_a_request_id_when_absent() {
+        let app = router_with(GatewayConfig::default());
+        let response = app.oneshot(get_req("/v1/usage")).await.unwrap();
+        let generated = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default()
+            .to_string();
+        assert!(!generated.is_empty(), "a request id must always come back");
+
+        // Two requests must not share an id, otherwise correlation is useless.
+        let app = router_with(GatewayConfig::default());
+        let second = app.oneshot(get_req("/v1/usage")).await.unwrap();
+        let other = second
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert_ne!(generated, other);
+    }
+
+    #[tokio::test]
+    async fn access_log_ignores_an_oversized_request_id() {
+        let app = router_with(GatewayConfig::default());
+        let huge = "z".repeat(200);
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .header("x-request-id", &huge)
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let echoed = response
+            .headers()
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert_ne!(echoed, huge, "oversized ids must be replaced, not echoed");
+        assert!(!echoed.is_empty());
     }
 
     #[tokio::test]

@@ -171,6 +171,26 @@ export LIMEN_DRAIN_GRACE_MS=5000
 cargo run -p limen-gateway -- serve
 ```
 
+## Logging
+
+Every line is one event with a stable name and machine-readable fields, so a collector can index `event`, `status` and `duration_ms` without a regex.
+
+| Variable | Values | Default |
+| --- | --- | --- |
+| `LIMEN_LOG_LEVEL` | `off`, `error`, `warn`, `info`, `debug` | `info` |
+| `LIMEN_LOG_FORMAT` | `json`, `text`, `auto` | `auto` (text on a terminal, JSON when piped) |
+
+```json
+{"auth":true,"event":"gateway.start","level":"info","listen":"127.0.0.1:8094","max_body_bytes":2097152,"rate_limit_rps":0,"tls":false,"ts":"2026-12-08T08:15:51.833Z","version":"0.1.0"}
+{"duration_ms":3,"event":"http.request","level":"info","method":"POST","path":"/v1/invoke","request_id":"upstream-abc-123","status":200,"ts":"2026-12-08T08:15:53.681Z"}
+```
+
+`http.request` carries `request_id`, `method`, `path`, `status` and `duration_ms`. The id comes from an inbound `x-request-id` when present (so a fronting proxy or a caller can stitch its logs to ours) and is generated otherwise; either way it is echoed on the response, which makes one bad request greppable end to end. Oversized or non-ASCII ids are replaced rather than reflected.
+
+Liveness, readiness, metrics and the console shell log at `debug`: a probe every few seconds is noise at the default level, not signal. Raise to `debug` when you actually want them.
+
+Events: `gateway.start`, `gateway.insecure_listen`, `gateway.shutdown.begin`, `gateway.shutdown.complete`, `gateway.serve_failed`, `http.request`.
+
 ## Fleet observability
 
 `GET /v1/agents` folds recorded spans into one row per agent: request count, allow / deny / escalate / admission-rejected counts, denial rate, tokens in/out, estimated cost, average span duration, last-active time, tenants, top tool and top model. Rows are sorted by cost and come with fleet totals. The console's **Agent fleet** panel renders the same data as a table with an allow/deny/escalate mini-bar and a colour-coded denial rate; clicking a row drills into that agent's real per-call span waterfall.

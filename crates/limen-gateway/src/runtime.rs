@@ -120,10 +120,12 @@ pub async fn serve(
             // and removes this instance while it can still answer, instead of
             // discovering the change through connection refused.
             readiness.begin_drain();
-            eprintln!(
-                "shutdown signal received: reporting not-ready for {}ms, then draining in-flight requests for up to {}s",
-                drain_grace.as_millis(),
-                DRAIN_TIMEOUT.as_secs()
+            crate::logging::info(
+                "gateway.shutdown.begin",
+                serde_json::json!({
+                    "drain_grace_ms": drain_grace.as_millis() as u64,
+                    "drain_timeout_s": DRAIN_TIMEOUT.as_secs(),
+                }),
             );
             tokio::time::sleep(drain_grace).await;
             handle.graceful_shutdown(Some(DRAIN_TIMEOUT));
@@ -147,7 +149,7 @@ pub async fn serve(
         }
     };
     if result.is_ok() {
-        eprintln!("drain complete: listener closed");
+        crate::logging::info("gateway.shutdown.complete", serde_json::json!({}));
     }
     result
 }

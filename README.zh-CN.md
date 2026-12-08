@@ -171,6 +171,26 @@ export LIMEN_DRAIN_GRACE_MS=5000
 cargo run -p limen-gateway -- serve
 ```
 
+## 日志
+
+每一行都是一个事件，带稳定的 `event` 名和机器可读字段，采集端不需要正则就能索引 `event`、`status`、`duration_ms`。
+
+| 环境变量 | 取值 | 默认 |
+| --- | --- | --- |
+| `LIMEN_LOG_LEVEL` | `off`、`error`、`warn`、`info`、`debug` | `info` |
+| `LIMEN_LOG_FORMAT` | `json`、`text`、`auto` | `auto`（终端用 text，管道用 JSON） |
+
+```json
+{"auth":true,"event":"gateway.start","level":"info","listen":"127.0.0.1:8094","max_body_bytes":2097152,"rate_limit_rps":0,"tls":false,"ts":"2026-12-08T08:15:51.833Z","version":"0.1.0"}
+{"duration_ms":3,"event":"http.request","level":"info","method":"POST","path":"/v1/invoke","request_id":"upstream-abc-123","status":200,"ts":"2026-12-08T08:15:53.681Z"}
+```
+
+`http.request` 带 `request_id`、`method`、`path`、`status`、`duration_ms`。请求 ID 优先取入站 `x-request-id`（这样前置代理或调用方可以把两侧日志串起来），没有就自己生成；两种情况都会回写到响应头，一次坏请求因此可以从头查到尾。过长或非 ASCII 的 ID 会被替换，不会原样反射。
+
+存活、就绪、metrics 与控制台外壳按 `debug` 记录：每几秒一次的探针在默认级别下是噪音而不是信号。真要看得把级别调到 `debug`。
+
+事件名：`gateway.start`、`gateway.insecure_listen`、`gateway.shutdown.begin`、`gateway.shutdown.complete`、`gateway.serve_failed`、`http.request`。
+
 ## Agent 舰队可观测性
 
 `GET /v1/agents` 把已记录的 span 折叠成每个 Agent 一行：请求数、允许 / 拒绝 / 升级 / 准入拒绝数、拒绝率、输入输出 token、估算成本、平均 span 耗时、最近活跃时间、所属租户、常用工具与常用模型。结果按成本降序，并附全局合计。控制台的 **Agent 舰队** 面板把同一份数据渲染成表格，带允许/拒绝/升级的迷你条和分色拒绝率；点击任意一行即可下钻到该 Agent 的真实逐次调用 span 瀑布图。

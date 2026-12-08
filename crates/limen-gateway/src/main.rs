@@ -8,6 +8,7 @@ mod eval;
 mod feedback;
 mod fleet;
 mod golden;
+mod logging;
 mod metrics;
 mod pipeline;
 mod runtime;
@@ -23,6 +24,7 @@ use config::GatewayConfig;
 use limen_audit::{greybox_fuzz, FuzzConfig, Policy, ToolGraph};
 use limen_cache::{simulate, SimConfig};
 use pipeline::Gateway;
+use serde_json::json;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -69,6 +71,7 @@ enum Commands {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
+    logging::init();
     let cli = Cli::parse();
     match cli.command {
         Commands::Serve { listen, config } => {
@@ -83,23 +86,53 @@ async fn main() -> Result<(), Box<dyn Error>> {
             } else {
                 "http"
             };
-            println!("Limen listening on {scheme}://{listen}");
-            println!("{}", describe_security(&config));
+            logging::debug(
+                "gateway.logging",
+                json!({
+                    "level": logging::level_name(logging::configured_level()),
+                    "format": match logging::configured_format() {
+                        logging::Format::Json => "json",
+                        logging::Format::Text => "text",
+                    },
+                }),
+            );
+            logging::info(
+                "gateway.start",
+                json!({
+                    "listen": listen,
+                    "scheme": scheme,
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "auth": config.security.require_auth,
+                    "tokens": config.security.tokens.len(),
+                    "max_body_bytes": config.security.max_body_bytes,
+                    "max_concurrency": config.security.max_concurrency,
+                    "rate_limit_rps": config.security.rate_limit_rps,
+                    "tls": config.tls.is_some(),
+                    "drain_grace_ms": config.runtime.drain_grace_ms,
+                }),
+            );
             if config.tls.is_none() && !runtime::is_loopback(&listen) {
-                eprintln!(
-                    "warning: serving plaintext HTTP on a non-loopback address; \
-                     set tls.cert_path/tls.key_path (LIMEN_TLS_CERT/LIMEN_TLS_KEY) \
-                     or terminate TLS in front of Limen"
+                logging::warn(
+                    "gateway.insecure_listen",
+                    json!({
+                        "listen": listen,
+                        "hint": "set tls.cert_path/tls.key_path (LIMEN_TLS_CERT/LIMEN_TLS_KEY) \
+                                 or terminate TLS in front of Limen",
+                    }),
                 );
             }
-            runtime::serve(
+            if let Err(error) = runtime::serve(
                 &listen,
                 app,
                 config.tls.as_ref(),
                 readiness,
                 std::time::Duration::from_millis(config.runtime.drain_grace_ms),
             )
-            .await?;
+            .await
+            {
+                logging::error("gateway.serve_failed", json!({"error": error.to_string()}));
+                return Err(error.into());
+            }
         }
         Commands::Fuzz { iterations, seed } => {
             let config = FuzzConfig {
