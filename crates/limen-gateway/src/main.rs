@@ -67,6 +67,20 @@ enum Commands {
         #[arg(long)]
         config: Option<String>,
     },
+    /// Probe a running gateway. Exits 0 when the endpoint answers 2xx.
+    ///
+    /// Intended for container and orchestrator probes: it uses the same HTTP
+    /// client the gateway already links, so the image needs no `curl`.
+    Healthcheck {
+        #[arg(
+            long,
+            default_value = "http://127.0.0.1:8080/readyz",
+            env = "LIMEN_HEALTHCHECK_URL"
+        )]
+        url: String,
+        #[arg(long, default_value_t = 2000)]
+        timeout_ms: u64,
+    },
 }
 
 #[tokio::main]
@@ -151,6 +165,22 @@ async fn main() -> Result<(), Box<dyn Error>> {
             };
             let report = simulate(&config);
             println!("{}", serde_json::to_string_pretty(&report)?);
+        }
+        Commands::Healthcheck { url, timeout_ms } => {
+            let agent = ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_millis(timeout_ms))
+                .build();
+            match agent.get(&url).call() {
+                Ok(response) if response.status() < 400 => {
+                    println!("ok {}", response.status());
+                }
+                Ok(response) => {
+                    return Err(format!("{} returned {}", url, response.status()).into());
+                }
+                Err(error) => {
+                    return Err(format!("{url} is not healthy: {error}").into());
+                }
+            }
         }
         Commands::Doctor { config } => {
             let config = load_config(config)?;

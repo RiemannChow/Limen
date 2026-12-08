@@ -92,6 +92,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/usage` | token 与估算成本合计，以及按模型拆分 |
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
 | `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
+| — | `limen healthcheck` | 基于 `/readyz` 的 CLI 探针，退出码 `0`/`1`，不需要 `curl` |
 
 ## 安全边界
 
@@ -170,6 +171,31 @@ export LIMEN_TLS_KEY=/etc/limen/key.pem
 export LIMEN_DRAIN_GRACE_MS=5000
 cargo run -p limen-gateway -- serve
 ```
+
+## 部署
+
+两阶段 `Dockerfile`：构建完把网关放到 `debian:bookworm-slim` 上，以非特权用户运行，不带编译器，也没有 shell 依赖。运行阶段只需要 CA 根证书，因为二进制链接的是 rustls 而不是 OpenSSL。
+
+```bash
+docker build -t limen .
+docker run --rm -p 8080:8080 \
+  -e LIMEN_AUTH_TOKENS="$(cat /run/secrets/limen_token)" \
+  -e LIMEN_IDENTITY_SECRET="$(cat /run/secrets/limen_identity)" \
+  -e LIMEN_REQUIRE_IDENTITY=true \
+  limen
+```
+
+镜像默认按服务器而不是 demo 的行为启动：`LIMEN_LISTEN=0.0.0.0:8080`、JSON 日志、`LIMEN_REQUIRE_AUTH=true`。没有给 `LIMEN_AUTH_TOKENS` 的容器会拒绝启动——安全边界那条 fail-closed 规则在镜像里同样成立。
+
+`limen healthcheck` 就是探针。它用的是二进制已经链接的 HTTP 客户端，所以镜像里不需要 `curl`：
+
+```bash
+limen healthcheck --url http://127.0.0.1:8080/readyz --timeout-ms 2000
+```
+
+2xx 退出 `0`，否则 `1`；不给 `--url` 时读 `LIMEN_HEALTHCHECK_URL`。Kubernetes 里存活探针指 `/healthz`、就绪探针指 `/readyz`：排空期间前者继续 `200`，后者返回 `503`。
+
+`.github/workflows/ci.yml` 跑 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`，再重跑一遍上面的参考数字（防止 README 与行为漂移），以及一次不发布任何东西的 Docker 构建。
 
 ## 日志
 

@@ -1,0 +1,15 @@
+# Build context hygiene: keep the image build to sources only.
+target/
+**/target/
+.git/
+.gitignore
+.github/
+*.jsonl
+**/*.rs.bk
+.DS_Store
+.idea/
+.vscode/
+Dockerfile
+.dockerignore
+README*.md
+LICENSE

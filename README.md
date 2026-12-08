@@ -92,6 +92,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 | `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
+| — | `limen healthcheck` | CLI probe over `/readyz`; exit `0`/`1`, no `curl` needed |
 
 ## Security boundary
 
@@ -170,6 +171,31 @@ export LIMEN_TLS_KEY=/etc/limen/key.pem
 export LIMEN_DRAIN_GRACE_MS=5000
 cargo run -p limen-gateway -- serve
 ```
+
+## Deploying
+
+A two-stage `Dockerfile` builds the gateway and ships it on `debian:bookworm-slim` as an unprivileged user with no compiler and no shell dependencies. The runtime stage needs only CA roots, because the binary links rustls rather than OpenSSL.
+
+```bash
+docker build -t limen .
+docker run --rm -p 8080:8080 \
+  -e LIMEN_AUTH_TOKENS="$(cat /run/secrets/limen_token)" \
+  -e LIMEN_IDENTITY_SECRET="$(cat /run/secrets/limen_identity)" \
+  -e LIMEN_REQUIRE_IDENTITY=true \
+  limen
+```
+
+The image defaults to server behaviour rather than demo behaviour: `LIMEN_LISTEN=0.0.0.0:8080`, JSON logs, and `LIMEN_REQUIRE_AUTH=true`. A container started without `LIMEN_AUTH_TOKENS` refuses to boot — the fail-closed rule from the security boundary applies inside the image too.
+
+`limen healthcheck` is the probe. It uses the HTTP client the binary already links, so the image carries no `curl`:
+
+```bash
+limen healthcheck --url http://127.0.0.1:8080/readyz --timeout-ms 2000
+```
+
+It exits `0` on a 2xx, `1` otherwise, and reads `LIMEN_HEALTHCHECK_URL` when the flag is omitted. Point Kubernetes at `/healthz` for liveness and `/readyz` for readiness: during a drain the first keeps returning `200` while the second returns `503`.
+
+`.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, a re-run of the reference numbers above (so the README cannot drift from behaviour), and a Docker build that publishes nothing.
 
 ## Logging
 
