@@ -95,6 +95,10 @@ The second call is denied even though its own payload is harmless: from that sta
 
 Boundaries: `stream: true` is accepted for compatibility but this endpoint returns a single JSON response. For incremental tool-call auditing use `/v1/stream/events` (caller-supplied events), or `POST /v1/upstream/stream` to proxy a real OpenAI-compatible SSE stream. The SSE endpoint audits each completed tool call before forwarding its frame: denied or paused frames are withheld, and a `limen.verdict` event is emitted for every audited decision. Prompt token counts are a `len/4` approximation unless an upstream adapter reports real usage. MCP tool discovery and A2A task/bus endpoints follow their own shapes and are not wrapped by this compatibility endpoint.
 
+## Evaluation gates
+
+`POST /v1/audit/eval` replays recorded audit spans against a candidate policy. `GET /v1/audit/golden/demo` returns a versioned golden dataset with independent expected decisions; `POST /v1/audit/golden` installs a dataset and stores a baseline snapshot, and `POST /v1/audit/golden/eval` measures a candidate against both the expected decisions and the baseline. Promotion is blocked when a previously passing case regresses or the pass rate falls below `min_pass_rate`. `GET /v1/audit/golden` returns the currently installed dataset and baseline.
+
 ## How the audit works
 
 A policy declares **forbidden states** (sets of facts), not forbidden strings. Tools declare preconditions (`requires`, `forbids`) and effects (`produces`, `consumes`). For each proposed call the engine:

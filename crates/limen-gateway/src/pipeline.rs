@@ -4,6 +4,7 @@ use crate::admission::{AdmissionController, AdmissionDecision};
 use crate::budget::BudgetLedger;
 use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
+use crate::golden::GoldenStore;
 use crate::metrics::Metrics;
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
@@ -29,6 +30,7 @@ pub struct Gateway {
     pub admission: AdmissionController,
     pub budgets: Arc<BudgetLedger>,
     pub feedback: Arc<PolicyFeedback>,
+    pub golden: Arc<GoldenStore>,
     pub identity: Arc<IdentityAuthority>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
@@ -111,6 +113,7 @@ impl Gateway {
             feedback: Arc::new(PolicyFeedback::new(
                 crate::feedback::FeedbackConfig::default(),
             )),
+            golden: Arc::new(GoldenStore::default()),
             identity: Arc::new(IdentityAuthority::new(
                 config.identity.secret.as_bytes(),
                 config.identity.audience.clone(),

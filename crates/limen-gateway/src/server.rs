@@ -3,6 +3,7 @@
 use crate::admission::AdmissionStats;
 use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
+use crate::golden::{demo_dataset, GoldenBaseline, GoldenDataset, GoldenReport, GoldenSnapshot};
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
 use crate::sse::SseAuditor;
@@ -44,6 +45,23 @@ pub struct ToolCallRequest {
     pub name: String,
     #[serde(default)]
     pub arguments: JsonValue,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct BaselineRequest {
+    pub dataset: GoldenDataset,
+    pub policy: Policy,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GoldenEvalRequest {
+    pub candidate: Policy,
+    #[serde(default = "default_min_pass_rate")]
+    pub min_pass_rate: f64,
+}
+
+fn default_min_pass_rate() -> f64 {
+    1.0
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +219,12 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/audit/policy", get(audit_policy))
         .route("/v1/audit/feedback", post(audit_feedback))
         .route("/v1/audit/eval", post(audit_eval))
+        .route(
+            "/v1/audit/golden",
+            get(golden_snapshot).post(golden_baseline),
+        )
+        .route("/v1/audit/golden/eval", post(golden_eval))
+        .route("/v1/audit/golden/demo", get(golden_demo))
         .route("/v1/cache/simulate", post(cache_simulate))
         .route("/v1/cache/compat", get(cache_compat))
         .route("/v1/cache/pin", post(cache_pin))
@@ -485,6 +509,32 @@ async fn audit_eval(
     let spans = state.traces.query(&query);
     let baseline = state.audit.policy();
     Json(replay(&spans, &baseline, &request))
+}
+
+async fn golden_demo() -> Json<GoldenDataset> {
+    Json(demo_dataset())
+}
+
+async fn golden_snapshot(State(state): State<Shared>) -> ApiResult<Json<GoldenSnapshot>> {
+    Ok(Json(state.golden.snapshot()?))
+}
+
+async fn golden_baseline(
+    State(state): State<Shared>,
+    Json(request): Json<BaselineRequest>,
+) -> ApiResult<Json<GoldenBaseline>> {
+    Ok(Json(state.golden.create(request.dataset, request.policy)?))
+}
+
+async fn golden_eval(
+    State(state): State<Shared>,
+    Json(request): Json<GoldenEvalRequest>,
+) -> ApiResult<Json<GoldenReport>> {
+    Ok(Json(
+        state
+            .golden
+            .evaluate(&request.candidate, request.min_pass_rate)?,
+    ))
 }
 
 async fn cache_simulate(Json(config): Json<SimConfig>) -> Json<SimulationReport> {
@@ -842,6 +892,64 @@ mod tests {
         assert!(!text.contains("withheld text"));
         assert!(text.contains("\"decision\":\"deny\""));
         assert!(text.contains("[BLOCKED]"));
+    }
+
+    #[tokio::test]
+    async fn golden_baseline_gates_a_weakened_policy() {
+        let state = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        let app = router(state);
+        let demo = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audit/golden/demo")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(demo.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(demo.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let dataset: GoldenDataset = serde_json::from_slice(&body).unwrap();
+        let policy = limen_audit::Policy::demo();
+        let baseline_payload = json!({"dataset": dataset, "policy": policy});
+        let created = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audit/golden")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(baseline_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::OK);
+
+        let mut candidate = policy.clone();
+        candidate.taint_threshold = 0.95;
+        let eval_payload = json!({"candidate": candidate, "min_pass_rate": 1.0});
+        let evaluated = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/audit/golden/eval")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(eval_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(evaluated.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(evaluated.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: GoldenReport = serde_json::from_slice(&body).unwrap();
+        assert!(report.regressions > 0);
+        assert!(!report.promotion_allowed);
     }
 
     #[tokio::test]
