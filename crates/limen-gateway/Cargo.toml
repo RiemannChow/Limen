@@ -21,6 +21,7 @@ axum.workspace = true
 clap.workspace = true
 ureq.workspace = true
 futures-core.workspace = true
+tower = { version = "0.5", features = ["limit", "util"] }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

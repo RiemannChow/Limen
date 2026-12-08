@@ -55,6 +55,10 @@ pub struct Metrics {
     pub errors: AtomicU64,
     pub cache_reuse: AtomicU64,
     pub backpressure: AtomicU64,
+    /// Requests rejected for a missing or invalid credential.
+    pub auth_failures: AtomicU64,
+    /// Requests rejected by the process-wide rate limiter.
+    pub rate_limited: AtomicU64,
     input_tokens: AtomicU64,
     output_tokens: AtomicU64,
     cached_tokens: AtomicU64,
@@ -221,6 +225,13 @@ impl Metrics {
             format!("limen_cache_reuse_total {}", Self::get(&self.cache_reuse)),
             "# TYPE limen_backpressure_total counter".to_string(),
             format!("limen_backpressure_total {}", Self::get(&self.backpressure)),
+            "# TYPE limen_auth_failures_total counter".to_string(),
+            format!(
+                "limen_auth_failures_total {}",
+                Self::get(&self.auth_failures)
+            ),
+            "# TYPE limen_rate_limited_total counter".to_string(),
+            format!("limen_rate_limited_total {}", Self::get(&self.rate_limited)),
             "# TYPE limen_tokens_total counter".to_string(),
             format!(
                 "limen_tokens_total{{direction=\"input\"}} {}",

@@ -6,6 +6,7 @@ use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
 use crate::golden::GoldenStore;
 use crate::metrics::Metrics;
+use crate::security::SecurityPolicy;
 use crate::tenant::{scoped_key, TenantRegistry};
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
@@ -34,6 +35,7 @@ pub struct Gateway {
     pub golden: Arc<GoldenStore>,
     pub identity: Arc<IdentityAuthority>,
     pub tenants: Arc<TenantRegistry>,
+    pub security: Arc<SecurityPolicy>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
@@ -124,6 +126,7 @@ impl Gateway {
             )),
             allow_dev_signing: config.identity.allow_dev_signing,
             tenants: Arc::new(TenantRegistry::new(&config.tenants)),
+            security: Arc::new(SecurityPolicy::new(&config.security)),
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
@@ -695,6 +698,7 @@ mod tests {
     fn rejects_requests_without_a_verified_identity_when_required() {
         let mut config = GatewayConfig::default();
         config.identity.require_identity = true;
+        config.identity.secret = "test-secret-not-the-shipped-default".into();
         let gateway = Gateway::new(&config).unwrap();
         let response = gateway.invoke(request(Vec::new(), "weather")).unwrap();
         assert_eq!(response.decision, "deny");
@@ -708,6 +712,7 @@ mod tests {
 
         let mut config = GatewayConfig::default();
         config.identity.require_identity = true;
+        config.identity.secret = "test-secret-not-the-shipped-default".into();
         config.tenants.allowed = vec!["acme".into()];
         config.budgets.insert(
             "agent:worker".into(),

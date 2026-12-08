@@ -90,6 +90,60 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/usage` | token 与估算成本合计，以及按模型拆分 |
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
 
+## 安全边界
+
+`limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/metrics`）之外的全部路由：
+
+| 关卡 | 行为 | 配置项 |
+| --- | --- | --- |
+| 入站鉴权 | `Authorization: Bearer <token>` 或 `x-limen-token: <token>`。缺失或错误 → `401` 并带 `WWW-Authenticate`，同时累加 `limen_auth_failures_total` | `security.require_auth`、`security.tokens` |
+| 全局限流 | 进程级令牌桶。超额请求 → `429` 并带 `Retry-After`，计入 `limen_rate_limited_total` | `security.rate_limit_rps`、`security.rate_limit_burst` |
+| 请求限额 | 请求体上限 → handler 执行前直接 `413`。在飞请求上限走排队而非丢弃 | `security.max_body_bytes`、`security.max_concurrency` |
+
+两种错误配置会在启动时被拒绝，而不是被默默容忍：
+
+- 打开了 `require_auth` 却没有配置任何 token —— 网关拒绝启动，而不是要么锁死所有人、要么放所有人进来。
+- 打开了 `require_identity` 但 `identity.secret` 仍是源码里自带的 `limen-development-secret` —— 这个字符串是公开的，接受它等于允许任何人自签 Agent 卡。
+
+凭据和密钥不必写进 JSON 文件。每一项设置都有环境变量覆盖，可以直接来自编排器的密钥存储：
+
+| 环境变量 | 字段 |
+| --- | --- |
+| `LIMEN_REQUIRE_AUTH` | `security.require_auth` |
+| `LIMEN_AUTH_TOKENS` | `security.tokens`（逗号分隔） |
+| `LIMEN_MAX_BODY_BYTES` | `security.max_body_bytes` |
+| `LIMEN_MAX_CONCURRENCY` | `security.max_concurrency` |
+| `LIMEN_RATE_LIMIT_RPS` | `security.rate_limit_rps` |
+| `LIMEN_RATE_LIMIT_BURST` | `security.rate_limit_burst` |
+| `LIMEN_IDENTITY_SECRET` | `identity.secret` |
+| `LIMEN_IDENTITY_AUDIENCE` | `identity.audience` |
+| `LIMEN_REQUIRE_IDENTITY` | `identity.require_identity` |
+| `LIMEN_ALLOW_DEV_SIGNING` | `identity.allow_dev_signing` |
+| `LIMEN_TRACE_CAPACITY` | `trace_capacity` |
+| `LIMEN_BUS_CAPACITY` | `bus_capacity` |
+| `LIMEN_TOP_K` | `top_k` |
+| `LIMEN_JOURNAL_PATH` | `journal_path` |
+
+一个生产形态的启动方式：控制台对运维仍然开放，但每个 API 调用都需鉴权：
+
+```bash
+export LIMEN_REQUIRE_AUTH=true
+export LIMEN_AUTH_TOKENS="$(cat /run/secrets/limen_token)"
+export LIMEN_IDENTITY_SECRET="$(cat /run/secrets/limen_identity)"
+export LIMEN_REQUIRE_IDENTITY=true
+export LIMEN_RATE_LIMIT_RPS=200
+export LIMEN_RATE_LIMIT_BURST=400
+cargo run -p limen-gateway -- serve --config examples/config.json
+```
+
+`limen doctor` 会打印解析后的安全姿态，配置错了在开始承载流量之前就能看见：
+
+```
+security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 rps, burst 400
+```
+
+开启鉴权后控制台仍然可用：页头有一个凭据按钮，把 token 存进 `sessionStorage`，并在每次控制台请求上作为 `Authorization: Bearer` 发送。没有 token 时按钮显示 `未鉴权`，被拒绝的调用会指向它，而不是静默失败。
+
 ## Agent 舰队可观测性
 
 `GET /v1/agents` 把已记录的 span 折叠成每个 Agent 一行：请求数、允许 / 拒绝 / 升级 / 准入拒绝数、拒绝率、输入输出 token、估算成本、平均 span 耗时、最近活跃时间、所属租户、常用工具与常用模型。结果按成本降序，并附全局合计。控制台的 **Agent 舰队** 面板把同一份数据渲染成表格，带允许/拒绝/升级的迷你条和分色拒绝率；点击任意一行即可下钻到该 Agent 的真实逐次调用 span 瀑布图。
@@ -136,7 +190,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 - demo 策略与工具图刻意做得小而可读，是起点，不是生产规则集。
 - MCP 检索的稠密侧是确定性特征哈希，不是学习出来的 embedding。它零依赖、可替换；RRF 层与具体模型无关。
 - KV 模拟使用合成 Zipf 局部性与近似成本/延迟模型。真实部署需要来自你服务栈的实测预填充速率、迁移成本和缓存兼容性。
-- 总线日志是本地磁盘上的 append-only JSONL。多副本持久化、exactly-once 投递与鉴权不在这个初版范围内。
+- 总线日志是本地磁盘上的 append-only JSONL。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额与密钥注入已由上面的安全边界覆盖。
 - Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
 - 因此 token 监测记录的是调用方声明的 `input_tokens` / `expected_output_tokens`，以及来自 KV 决策表的 `cached_tokens`。成本按 `ModelSpec` 单价估算。这个版本没有分词器，也不校验上游用量；接入服务栈时，用适配器把真实 `usage` 喂进 `Metrics::record_usage`。
 

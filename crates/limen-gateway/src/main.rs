@@ -10,6 +10,7 @@ mod fleet;
 mod golden;
 mod metrics;
 mod pipeline;
+mod security;
 mod server;
 mod sse;
 mod stream;
@@ -75,6 +76,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             let app = server::router(gateway);
             let listener = tokio::net::TcpListener::bind(&listen).await?;
             println!("Limen listening on http://{listen}");
+            println!("{}", describe_security(&config));
             axum::serve(listener, app).await?;
         }
         Commands::Fuzz { iterations, seed } => {
@@ -100,14 +102,34 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("limen {}", env!("CARGO_PKG_VERSION"));
             println!("modules: limen-audit, limen-cache, limen-mcp, limen-bus, limen-trace");
             println!("config: ok ({} configured tools)", config.tools.len());
+            println!("{}", describe_security(&config));
         }
     }
     Ok(())
 }
 
+/// One-line security posture, printed at startup and by `limen doctor` so an
+/// operator can see at a glance whether the deployment is locked down.
+fn describe_security(config: &GatewayConfig) -> String {
+    let auth = if config.security.require_auth {
+        format!("on ({} token(s))", config.security.tokens.len())
+    } else {
+        "off (demo mode: any caller can reach /v1)".to_string()
+    };
+    let rate = if config.security.rate_limit_rps == 0 {
+        "unlimited".to_string()
+    } else {
+        format!(
+            "{} rps, burst {}",
+            config.security.rate_limit_rps, config.security.rate_limit_burst
+        )
+    };
+    format!(
+        "security: auth {auth}; body<={} bytes; concurrency<={}; rate {rate}",
+        config.security.max_body_bytes, config.security.max_concurrency
+    )
+}
+
 fn load_config(path: Option<String>) -> Result<GatewayConfig, Box<dyn Error>> {
-    match path {
-        Some(path) => Ok(GatewayConfig::from_file(path)?),
-        None => Ok(GatewayConfig::default()),
-    }
+    Ok(GatewayConfig::load(path.as_deref())?)
 }

@@ -79,5 +79,14 @@
       "risk": "low"
     }
   ],
-  "top_k": 6
+  "top_k": 6,
+  "security": {
+    "require_auth": false,
+    "tokens": [],
+    "public_paths": ["/", "/console", "/healthz", "/metrics"],
+    "max_body_bytes": 2097152,
+    "max_concurrency": 512,
+    "rate_limit_rps": 0,
+    "rate_limit_burst": 0
+  }
 }

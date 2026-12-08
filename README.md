@@ -90,6 +90,60 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 
+## Security boundary
+
+`limen serve` is a local demo out of the box and a locked door once configured. Three guards run before any handler, on every route except the public set (`/`, `/console`, `/healthz`, `/metrics`):
+
+| Guard | Behaviour | Knob |
+| --- | --- | --- |
+| Inbound authentication | `Authorization: Bearer <token>` or `x-limen-token: <token>`. Missing or wrong credential → `401` with `WWW-Authenticate`, and a `limen_auth_failures_total` bump | `security.require_auth`, `security.tokens` |
+| Rate limiting | One process-wide token bucket. Excess requests → `429` with `Retry-After`, counted in `limen_rate_limited_total` | `security.rate_limit_rps`, `security.rate_limit_burst` |
+| Request limits | Body ceiling → `413` before the handler runs. In-flight ceiling queues rather than drops | `security.max_body_bytes`, `security.max_concurrency` |
+
+Two failure modes are rejected at startup instead of being silently tolerated:
+
+- `require_auth` on with no token configured — the gateway refuses to boot rather than either locking everyone out or letting everyone in.
+- `require_identity` on while `identity.secret` is still the shipped `limen-development-secret` — that string is public knowledge, so accepting it would let anyone mint agent cards.
+
+Credentials and secrets do not have to live in the JSON file. Every setting has an environment override, so they can come from the orchestrator's secret store:
+
+| Variable | Field |
+| --- | --- |
+| `LIMEN_REQUIRE_AUTH` | `security.require_auth` |
+| `LIMEN_AUTH_TOKENS` | `security.tokens` (comma separated) |
+| `LIMEN_MAX_BODY_BYTES` | `security.max_body_bytes` |
+| `LIMEN_MAX_CONCURRENCY` | `security.max_concurrency` |
+| `LIMEN_RATE_LIMIT_RPS` | `security.rate_limit_rps` |
+| `LIMEN_RATE_LIMIT_BURST` | `security.rate_limit_burst` |
+| `LIMEN_IDENTITY_SECRET` | `identity.secret` |
+| `LIMEN_IDENTITY_AUDIENCE` | `identity.audience` |
+| `LIMEN_REQUIRE_IDENTITY` | `identity.require_identity` |
+| `LIMEN_ALLOW_DEV_SIGNING` | `identity.allow_dev_signing` |
+| `LIMEN_TRACE_CAPACITY` | `trace_capacity` |
+| `LIMEN_BUS_CAPACITY` | `bus_capacity` |
+| `LIMEN_TOP_K` | `top_k` |
+| `LIMEN_JOURNAL_PATH` | `journal_path` |
+
+A production-shaped start, with the console still open for operators but every API call authenticated:
+
+```bash
+export LIMEN_REQUIRE_AUTH=true
+export LIMEN_AUTH_TOKENS="$(cat /run/secrets/limen_token)"
+export LIMEN_IDENTITY_SECRET="$(cat /run/secrets/limen_identity)"
+export LIMEN_REQUIRE_IDENTITY=true
+export LIMEN_RATE_LIMIT_RPS=200
+export LIMEN_RATE_LIMIT_BURST=400
+cargo run -p limen-gateway -- serve --config examples/config.json
+```
+
+`limen doctor` prints the resolved posture, so a misconfigured deployment is visible before it serves traffic:
+
+```
+security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 rps, burst 400
+```
+
+The console stays usable with auth on: the header carries a credential chip that stores the token in `sessionStorage` and sends it as `Authorization: Bearer` on every console request. Without a token the chip reads `未鉴权` and a rejected call points at it instead of failing silently.
+
 ## Fleet observability
 
 `GET /v1/agents` folds recorded spans into one row per agent: request count, allow / deny / escalate / admission-rejected counts, denial rate, tokens in/out, estimated cost, average span duration, last-active time, tenants, top tool and top model. Rows are sorted by cost and come with fleet totals. The console's **Agent fleet** panel renders the same data as a table with an allow/deny/escalate mini-bar and a colour-coded denial rate; clicking a row drills into that agent's real per-call span waterfall.
@@ -136,7 +190,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The demo policy and tool graph are intentionally small and readable; they are a starting point, not a production ruleset.
 - The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
-- The bus journal is append-only JSONL on local disk. Multi-replica durability, exactly-once delivery and auth are outside this first version.
+- The bus journal is append-only JSONL on local disk. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits and secret injection are covered by the security boundary above.
 - Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
 - Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
 

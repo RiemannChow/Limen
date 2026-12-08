@@ -70,6 +70,10 @@
   .dot.off { background: var(--red); box-shadow: 0 0 0 4px rgba(255,95,126,.14); }
   @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:.45} }
   .ver { font: 11px var(--mono); color: var(--faint); border: 1px solid var(--line); border-radius: 6px; padding: 3px 8px; }
+  .cred { font: 11px var(--mono); color: var(--amber); background: rgba(255,193,94,.08); border: 1px solid rgba(255,193,94,.35); border-radius: 6px; padding: 3px 9px; cursor: pointer; letter-spacing: .04em; transition: all .18s; }
+  .cred:hover { background: rgba(255,193,94,.16); border-color: rgba(255,193,94,.6); }
+  .cred.on { color: var(--green); background: rgba(56,232,160,.08); border-color: rgba(56,232,160,.38); }
+  .cred.on:hover { background: rgba(56,232,160,.16); border-color: rgba(56,232,160,.62); }
 
   /* hero */
   .hero { padding: 54px 0 34px; }
@@ -366,6 +370,7 @@
     </div>
     <div class="header-right">
       <div class="live"><span id="dot" class="dot"></span><span id="status-text">连接中…</span></div>
+      <button class="cred" id="cred-btn" title="设置访问凭据（Authorization: Bearer）"><span id="cred-state">未鉴权</span></button>
       <span class="ver" id="ver-tag">v0.1.0</span>
     </div>
   </div>
@@ -627,15 +632,38 @@ function pretty(v) { return JSON.stringify(v, null, 2); }
 function num(v, digits = 2) { return typeof v === 'number' ? v.toFixed(digits) : String(v); }
 function clock() { const d = new Date(); return d.toTimeString().slice(0, 8); }
 
+/* ---------- credential ---------- */
+const TOKEN_KEY = 'limen_token';
+function authToken() { try { return sessionStorage.getItem(TOKEN_KEY) || ''; } catch (_) { return ''; } }
+function paintCred() {
+  const btn = $('#cred-btn');
+  if (!btn) return;
+  const on = !!authToken();
+  btn.classList.toggle('on', on);
+  $('#cred-state').textContent = on ? '已鉴权' : '未鉴权';
+}
+function askCred() {
+  const next = window.prompt('访问凭据（作为 Authorization: Bearer 发送）\n留空则清除已保存的凭据', authToken());
+  if (next === null) return;
+  const value = next.trim();
+  try { value ? sessionStorage.setItem(TOKEN_KEY, value) : sessionStorage.removeItem(TOKEN_KEY); } catch (_) {}
+  paintCred();
+  logEvent(value ? '已设置访问凭据' : '已清除访问凭据', 'info');
+}
+
 async function api(path, options = {}) {
   const opts = Object.assign({}, options);
   opts.headers = Object.assign({'content-type': 'application/json'}, options.headers || {});
+  const token = authToken();
+  if (token) opts.headers['authorization'] = 'Bearer ' + token;
   const res = await fetch(path, opts);
   const text = await res.text();
   let body;
   try { body = JSON.parse(text); } catch (_) { body = text; }
   if (!res.ok) {
-    const msg = typeof body === 'string' ? body : (body.error || pretty(body));
+    if (res.status === 401) paintCred();
+    let msg = typeof body === 'string' ? body : (body.error || pretty(body));
+    if (res.status === 401) msg += '（点击右上角凭据按钮填入 token）';
     throw new Error('HTTP ' + res.status + ': ' + msg);
   }
   return body;
@@ -1158,6 +1186,10 @@ $('#sim-run').addEventListener('click', async () => {
     logEvent('路由模拟 · 综合增益 ' + num(d.score_gain) + 'x', 'ok');
   } catch (err) { showError('#sim-result', err); }
 });
+
+/* ---------- credential bootstrap ---------- */
+$('#cred-btn').addEventListener('click', askCred);
+paintCred();
 </script>
 </body>
 </html>

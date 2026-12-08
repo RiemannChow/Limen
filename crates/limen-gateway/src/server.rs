@@ -10,8 +10,9 @@ use crate::pipeline::Gateway;
 use crate::sse::SseAuditor;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
 use crate::upstream::{ChatMessage, UpstreamRequest};
-use axum::extract::{Path, Query, State};
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::StatusCode;
+use axum::middleware;
 use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -31,6 +32,7 @@ use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use tower::limit::ConcurrencyLimitLayer;
 
 type Shared = Arc<Gateway>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -204,12 +206,38 @@ impl From<serde_json::Error> for ApiError {
     }
 }
 
+/// Build the HTTP surface.
+///
+/// The router is split in two on purpose. Public routes (console shell,
+/// liveness, metrics) are mounted directly; every other route is mounted on an
+/// inner router that carries the security stack, so a new endpoint cannot be
+/// added without inheriting authentication, rate limiting, the body ceiling and
+/// the concurrency ceiling.
 pub fn router(state: Shared) -> Router {
+    let security = state.security.clone();
+    let protected = protected_routes()
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::require_token,
+        ))
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            crate::security::rate_limit,
+        ))
+        .layer(DefaultBodyLimit::max(security.max_body_bytes))
+        .layer(ConcurrencyLimitLayer::new(security.max_concurrency));
+
     Router::new()
         .route("/", get(console))
         .route("/console", get(console))
         .route("/healthz", get(health))
         .route("/metrics", get(metrics))
+        .merge(protected)
+        .with_state(state)
+}
+
+fn protected_routes() -> Router<Shared> {
+    Router::new()
         .route("/v1/usage", get(usage))
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
@@ -244,7 +272,6 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/bus/tasks/{task_id}/messages", post(bus_send))
         .route("/v1/bus/tasks/{task_id}/messages", get(bus_recv))
         .route("/v1/bus/tasks/{task_id}/replay", get(bus_replay))
-        .with_state(state)
 }
 
 async fn console() -> Html<&'static str> {
@@ -740,6 +767,168 @@ mod tests {
     fn test_router() -> Router {
         let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
         router(gateway)
+    }
+
+    fn router_with(config: GatewayConfig) -> Router {
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        router(gateway)
+    }
+
+    fn guarded_config() -> GatewayConfig {
+        let mut config = GatewayConfig::default();
+        config.security.require_auth = true;
+        config.security.tokens = vec!["test-token".into()];
+        config
+    }
+
+    fn get_req(uri: &str) -> axum::http::Request<axum::body::Body> {
+        axum::http::Request::builder()
+            .method("GET")
+            .uri(uri)
+            .body(axum::body::Body::empty())
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn protected_routes_reject_missing_credentials() {
+        let app = router_with(guarded_config());
+        let response = app.oneshot(get_req("/v1/usage")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            response
+                .headers()
+                .get("www-authenticate")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer realm=\"limen\"")
+        );
+    }
+
+    #[tokio::test]
+    async fn protected_routes_reject_wrong_credentials() {
+        let app = router_with(guarded_config());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .header("authorization", "Bearer not-the-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn protected_routes_accept_the_configured_token() {
+        let app = router_with(guarded_config());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .header("authorization", "Bearer test-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // The alternate header is accepted too, so agents that cannot set
+        // `Authorization` still work.
+        let app = router_with(guarded_config());
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/usage")
+                    .header(crate::security::TOKEN_HEADER, "test-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn public_routes_stay_reachable_without_credentials() {
+        for uri in ["/healthz", "/metrics", "/", "/console"] {
+            let app = router_with(guarded_config());
+            let response = app.oneshot(get_req(uri)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{uri} should be public");
+        }
+    }
+
+    #[tokio::test]
+    async fn auth_failures_are_counted_in_metrics() {
+        let config = guarded_config();
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(gateway.clone());
+        let response = app.oneshot(get_req("/v1/usage")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            gateway
+                .metrics
+                .auth_failures
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert!(gateway
+            .metrics
+            .render()
+            .contains("limen_auth_failures_total 1"));
+    }
+
+    #[tokio::test]
+    async fn oversized_bodies_are_rejected_before_the_handler() {
+        let mut config = GatewayConfig::default();
+        config.security.max_body_bytes = 256;
+        let app = router_with(config);
+        let payload = json!({
+            "agent_id": "bulk",
+            "intent": "x".repeat(2048),
+            "calls": [],
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/invoke")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[tokio::test]
+    async fn rate_limiter_sheds_load_with_429() {
+        let mut config = GatewayConfig::default();
+        config.security.rate_limit_rps = 1;
+        config.security.rate_limit_burst = 1;
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(gateway.clone());
+
+        let first = app.clone().oneshot(get_req("/v1/usage")).await.unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+
+        let second = app.clone().oneshot(get_req("/v1/usage")).await.unwrap();
+        assert_eq!(second.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert!(second.headers().contains_key("retry-after"));
+
+        // Liveness probes must keep working even while the limiter is saturated,
+        // otherwise Kubernetes would restart a healthy pod under load.
+        let health = app.oneshot(get_req("/healthz")).await.unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+        assert_eq!(
+            gateway
+                .metrics
+                .rate_limited
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 
     #[tokio::test]

@@ -1,5 +1,11 @@
 //! Gateway configuration. Everything has a safe default so `limen serve`
 //! works with no flags.
+//!
+//! Production deployments override the file (or the defaults) through
+//! environment variables — see [`GatewayConfig::apply_env_from`]. Secrets are
+//! deliberately *not* required to live in the JSON file: `LIMEN_AUTH_TOKENS`
+//! and `LIMEN_IDENTITY_SECRET` exist so credentials can come from the
+//! orchestrator's secret store instead of a checked-in config.
 
 use limen_audit::Policy;
 use limen_cache::ModelSpec;
@@ -12,8 +18,13 @@ use std::path::Path;
 
 use crate::admission::AdmissionConfig;
 use crate::budget::AgentBudget;
+use crate::security::DEFAULT_PUBLIC_PATHS;
 use crate::tenant::TenantConfig;
 use crate::upstream::UpstreamConfig;
+
+/// The well-known secret shipped in the source tree. Accepted for local demos
+/// only: `validate` refuses to start with it once identity is enforced.
+pub const DEFAULT_DEV_SECRET: &str = "limen-development-secret";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityConfig {
@@ -31,7 +42,7 @@ pub struct IdentityConfig {
 }
 
 fn default_identity_secret() -> String {
-    "limen-development-secret".to_string()
+    DEFAULT_DEV_SECRET.to_string()
 }
 fn default_identity_audience() -> String {
     DEFAULT_AUDIENCE.to_string()
@@ -48,6 +59,62 @@ impl Default for IdentityConfig {
             audience: default_identity_audience(),
             max_delegation_depth: default_max_delegation_depth(),
             allow_dev_signing: false,
+        }
+    }
+}
+
+/// Inbound authentication and admission control.
+///
+/// `require_auth` defaults to `false` so the local demo keeps working, but
+/// `validate` refuses to start when it is on with no credential configured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityConfig {
+    /// Require a bearer credential on every non-public route.
+    #[serde(default)]
+    pub require_auth: bool,
+    /// Accepted bearer credentials. Compare in constant time; never logged.
+    #[serde(default)]
+    pub tokens: Vec<String>,
+    /// Routes reachable without a credential.
+    #[serde(default = "default_public_paths")]
+    pub public_paths: Vec<String>,
+    /// Largest accepted request body, in bytes.
+    #[serde(default = "default_max_body_bytes")]
+    pub max_body_bytes: usize,
+    /// Maximum number of requests in flight at once.
+    #[serde(default = "default_max_concurrency")]
+    pub max_concurrency: usize,
+    /// Process-wide request budget per second. `0` disables the limiter.
+    #[serde(default)]
+    pub rate_limit_rps: u32,
+    /// Bucket depth for bursts; clamped up to `rate_limit_rps`.
+    #[serde(default)]
+    pub rate_limit_burst: u32,
+}
+
+fn default_public_paths() -> Vec<String> {
+    DEFAULT_PUBLIC_PATHS
+        .iter()
+        .map(|path| path.to_string())
+        .collect()
+}
+fn default_max_body_bytes() -> usize {
+    2 * 1024 * 1024
+}
+fn default_max_concurrency() -> usize {
+    512
+}
+
+impl Default for SecurityConfig {
+    fn default() -> Self {
+        Self {
+            require_auth: false,
+            tokens: Vec::new(),
+            public_paths: default_public_paths(),
+            max_body_bytes: default_max_body_bytes(),
+            max_concurrency: default_max_concurrency(),
+            rate_limit_rps: 0,
+            rate_limit_burst: 0,
         }
     }
 }
@@ -80,6 +147,8 @@ pub struct GatewayConfig {
     pub admission: AdmissionConfig,
     #[serde(default)]
     pub identity: IdentityConfig,
+    #[serde(default)]
+    pub security: SecurityConfig,
     #[serde(default)]
     pub tenants: TenantConfig,
 }
@@ -116,6 +185,7 @@ impl Default for GatewayConfig {
             budgets: BTreeMap::new(),
             admission: AdmissionConfig::default(),
             identity: IdentityConfig::default(),
+            security: SecurityConfig::default(),
             tenants: TenantConfig::default(),
         }
     }
@@ -127,6 +197,100 @@ impl GatewayConfig {
         let config: GatewayConfig = serde_json::from_str(&text)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Resolve the effective configuration: file (or defaults) first, then
+    /// environment overrides, then validation. This is the entry point used by
+    /// `limen serve` and `limen doctor`.
+    pub fn load(path: Option<&str>) -> Result<Self> {
+        let mut config = match path {
+            Some(path) => Self::from_file(path)?,
+            None => Self::default(),
+        };
+        config.apply_env()?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    /// Apply `LIMEN_*` environment overrides from the process environment.
+    pub fn apply_env(&mut self) -> Result<()> {
+        self.apply_env_from(|key| std::env::var(key).ok())
+    }
+
+    /// Apply overrides from an arbitrary lookup. Split out from [`Self::apply_env`]
+    /// so the mapping is testable without mutating process-wide state.
+    ///
+    /// Recognised variables:
+    ///
+    /// | Variable | Field |
+    /// | --- | --- |
+    /// | `LIMEN_REQUIRE_AUTH` | `security.require_auth` |
+    /// | `LIMEN_AUTH_TOKENS` | `security.tokens` (comma separated) |
+    /// | `LIMEN_MAX_BODY_BYTES` | `security.max_body_bytes` |
+    /// | `LIMEN_MAX_CONCURRENCY` | `security.max_concurrency` |
+    /// | `LIMEN_RATE_LIMIT_RPS` | `security.rate_limit_rps` |
+    /// | `LIMEN_RATE_LIMIT_BURST` | `security.rate_limit_burst` |
+    /// | `LIMEN_IDENTITY_SECRET` | `identity.secret` |
+    /// | `LIMEN_IDENTITY_AUDIENCE` | `identity.audience` |
+    /// | `LIMEN_REQUIRE_IDENTITY` | `identity.require_identity` |
+    /// | `LIMEN_ALLOW_DEV_SIGNING` | `identity.allow_dev_signing` |
+    /// | `LIMEN_TRACE_CAPACITY` | `trace_capacity` |
+    /// | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
+    /// | `LIMEN_TOP_K` | `top_k` |
+    /// | `LIMEN_JOURNAL_PATH` | `journal_path` |
+    pub fn apply_env_from<F>(&mut self, lookup: F) -> Result<()>
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let get = |key: &str| lookup(key).map(|value| value.trim().to_string());
+
+        if let Some(value) = get("LIMEN_REQUIRE_AUTH") {
+            self.security.require_auth = parse_bool("LIMEN_REQUIRE_AUTH", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUTH_TOKENS") {
+            self.security.tokens = value
+                .split(',')
+                .map(|token| token.trim().to_string())
+                .filter(|token| !token.is_empty())
+                .collect();
+        }
+        if let Some(value) = get("LIMEN_MAX_BODY_BYTES") {
+            self.security.max_body_bytes = parse_usize("LIMEN_MAX_BODY_BYTES", &value)?;
+        }
+        if let Some(value) = get("LIMEN_MAX_CONCURRENCY") {
+            self.security.max_concurrency = parse_usize("LIMEN_MAX_CONCURRENCY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_RATE_LIMIT_RPS") {
+            self.security.rate_limit_rps = parse_u32("LIMEN_RATE_LIMIT_RPS", &value)?;
+        }
+        if let Some(value) = get("LIMEN_RATE_LIMIT_BURST") {
+            self.security.rate_limit_burst = parse_u32("LIMEN_RATE_LIMIT_BURST", &value)?;
+        }
+        if let Some(value) = get("LIMEN_IDENTITY_SECRET") {
+            self.identity.secret = value;
+        }
+        if let Some(value) = get("LIMEN_IDENTITY_AUDIENCE") {
+            self.identity.audience = value;
+        }
+        if let Some(value) = get("LIMEN_REQUIRE_IDENTITY") {
+            self.identity.require_identity = parse_bool("LIMEN_REQUIRE_IDENTITY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_ALLOW_DEV_SIGNING") {
+            self.identity.allow_dev_signing = parse_bool("LIMEN_ALLOW_DEV_SIGNING", &value)?;
+        }
+        if let Some(value) = get("LIMEN_TRACE_CAPACITY") {
+            self.trace_capacity = parse_usize("LIMEN_TRACE_CAPACITY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_BUS_CAPACITY") {
+            self.bus_capacity = parse_usize("LIMEN_BUS_CAPACITY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_TOP_K") {
+            self.top_k = parse_usize("LIMEN_TOP_K", &value)?;
+        }
+        if let Some(value) = get("LIMEN_JOURNAL_PATH") {
+            self.journal_path = if value.is_empty() { None } else { Some(value) };
+        }
+        Ok(())
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -159,6 +323,49 @@ impl GatewayConfig {
                 "max_delegation_depth must be > 0".into(),
             ));
         }
+        // Fail closed: the shipped development secret is public knowledge, so
+        // enabling identity verification with it would let anyone mint cards.
+        if self.identity.require_identity && self.identity.secret == DEFAULT_DEV_SECRET {
+            return Err(LimenError::InvalidInput(
+                "identity.require_identity is on but identity.secret is the built-in \
+                 development secret; set LIMEN_IDENTITY_SECRET or identity.secret"
+                    .into(),
+            ));
+        }
+        // Fail closed: requiring auth with no credential configured would lock
+        // every caller out, and silently allowing them in is worse.
+        if self.security.require_auth && self.security.tokens.is_empty() {
+            return Err(LimenError::InvalidInput(
+                "security.require_auth is on but no tokens are configured; set \
+                 LIMEN_AUTH_TOKENS or security.tokens"
+                    .into(),
+            ));
+        }
+        if self
+            .security
+            .tokens
+            .iter()
+            .any(|token| token.trim().is_empty())
+        {
+            return Err(LimenError::InvalidInput(
+                "security tokens must not be empty".into(),
+            ));
+        }
+        if self.security.max_body_bytes == 0 {
+            return Err(LimenError::InvalidInput(
+                "security.max_body_bytes must be > 0".into(),
+            ));
+        }
+        if self.security.max_concurrency == 0 {
+            return Err(LimenError::InvalidInput(
+                "security.max_concurrency must be > 0".into(),
+            ));
+        }
+        if self.security.rate_limit_rps > 0 && self.security.rate_limit_burst == 0 {
+            return Err(LimenError::InvalidInput(
+                "security.rate_limit_burst must be > 0 when rate_limit_rps is set".into(),
+            ));
+        }
         if self
             .tenants
             .allowed
@@ -179,6 +386,32 @@ impl GatewayConfig {
     pub fn models(&self) -> Vec<ModelSpec> {
         self.models.clone().unwrap_or_else(ModelSpec::demo_models)
     }
+}
+
+fn parse_bool(key: &str, value: &str) -> Result<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => Ok(true),
+        "0" | "false" | "no" | "off" => Ok(false),
+        other => Err(LimenError::InvalidInput(format!(
+            "{key} must be a boolean, got {other:?}"
+        ))),
+    }
+}
+
+fn parse_usize(key: &str, value: &str) -> Result<usize> {
+    value.trim().parse::<usize>().map_err(|_| {
+        LimenError::InvalidInput(format!(
+            "{key} must be a non-negative integer, got {value:?}"
+        ))
+    })
+}
+
+fn parse_u32(key: &str, value: &str) -> Result<u32> {
+    value.trim().parse::<u32>().map_err(|_| {
+        LimenError::InvalidInput(format!(
+            "{key} must be a non-negative integer, got {value:?}"
+        ))
+    })
 }
 
 #[cfg(test)]
@@ -207,5 +440,88 @@ mod tests {
             ..GatewayConfig::default()
         };
         assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn require_auth_without_tokens_fails_closed() {
+        let mut config = GatewayConfig::default();
+        config.security.require_auth = true;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("no tokens are configured"), "{error}");
+    }
+
+    #[test]
+    fn development_secret_is_rejected_when_identity_is_required() {
+        let mut config = GatewayConfig::default();
+        config.identity.require_identity = true;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("built-in"), "{error}");
+
+        config.identity.secret = "a-real-secret-from-the-vault".into();
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn env_overrides_replace_secrets_and_limits() {
+        let mut config = GatewayConfig::default();
+        let vars = [
+            ("LIMEN_REQUIRE_AUTH", "true"),
+            ("LIMEN_AUTH_TOKENS", "alpha, beta ,,gamma"),
+            ("LIMEN_MAX_BODY_BYTES", "4096"),
+            ("LIMEN_MAX_CONCURRENCY", "32"),
+            ("LIMEN_RATE_LIMIT_RPS", "200"),
+            ("LIMEN_RATE_LIMIT_BURST", "400"),
+            ("LIMEN_IDENTITY_SECRET", "from-the-vault"),
+            ("LIMEN_REQUIRE_IDENTITY", "yes"),
+            ("LIMEN_TRACE_CAPACITY", "1234"),
+            ("LIMEN_JOURNAL_PATH", "/var/lib/limen/bus.jsonl"),
+        ];
+        config
+            .apply_env_from(|key| {
+                vars.iter()
+                    .find(|(name, _)| *name == key)
+                    .map(|(_, value)| (*value).to_string())
+            })
+            .unwrap();
+        config.validate().unwrap();
+
+        assert!(config.security.require_auth);
+        assert_eq!(config.security.tokens, ["alpha", "beta", "gamma"]);
+        assert_eq!(config.security.max_body_bytes, 4096);
+        assert_eq!(config.security.max_concurrency, 32);
+        assert_eq!(config.security.rate_limit_rps, 200);
+        assert_eq!(config.identity.secret, "from-the-vault");
+        assert!(config.identity.require_identity);
+        assert_eq!(config.trace_capacity, 1234);
+        assert_eq!(
+            config.journal_path.as_deref(),
+            Some("/var/lib/limen/bus.jsonl")
+        );
+    }
+
+    #[test]
+    fn malformed_env_values_are_named_in_the_error() {
+        let mut config = GatewayConfig::default();
+        let error = config
+            .apply_env_from(|key| (key == "LIMEN_MAX_BODY_BYTES").then(|| "lots".to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIMEN_MAX_BODY_BYTES"), "{error}");
+
+        let error = config
+            .apply_env_from(|key| (key == "LIMEN_REQUIRE_AUTH").then(|| "maybe".to_string()))
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIMEN_REQUIRE_AUTH"), "{error}");
+    }
+
+    #[test]
+    fn security_defaults_are_production_safe() {
+        let security = SecurityConfig::default();
+        assert_eq!(security.max_body_bytes, 2 * 1024 * 1024);
+        assert_eq!(security.max_concurrency, 512);
+        assert_eq!(security.rate_limit_rps, 0);
+        assert!(security.public_paths.contains(&"/healthz".to_string()));
+        assert!(!security.public_paths.contains(&"/v1/invoke".to_string()));
     }
 }
