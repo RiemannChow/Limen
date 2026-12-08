@@ -6,6 +6,7 @@ use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
 use crate::golden::GoldenStore;
 use crate::metrics::Metrics;
+use crate::tenant::{scoped_key, TenantRegistry};
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, ToolGraph, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
@@ -32,6 +33,7 @@ pub struct Gateway {
     pub feedback: Arc<PolicyFeedback>,
     pub golden: Arc<GoldenStore>,
     pub identity: Arc<IdentityAuthority>,
+    pub tenants: Arc<TenantRegistry>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
@@ -121,6 +123,7 @@ impl Gateway {
                 config.identity.require_identity,
             )),
             allow_dev_signing: config.identity.allow_dev_signing,
+            tenants: Arc::new(TenantRegistry::new(&config.tenants)),
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
@@ -167,6 +170,14 @@ impl Gateway {
             name,
             kind,
             started,
+        )
+        .with_attribute(
+            "tenant",
+            request
+                .labels
+                .get("tenant")
+                .map(String::as_str)
+                .unwrap_or_else(|| crate::tenant::DEFAULT_TENANT),
         )
     }
 
@@ -215,13 +226,32 @@ impl Gateway {
             // to the verified principal rather than the caller-supplied string.
             request.agent_id = identity.principal.clone();
         }
+        let tenant = match self.tenants.resolve(&request, verified_identity.as_ref()) {
+            Ok(tenant) => tenant,
+            Err(error) => {
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason: error.to_string(),
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"tenant": "denied"}),
+                    upstream: None,
+                });
+            }
+        };
+        request.labels.insert("tenant".into(), tenant.clone());
+        self.metrics.record_tenant(&tenant);
         let idempotency_key = request
             .labels
             .get("idempotency_key")
             .map(|value| value.as_str());
-        let (admission, _permit) = self
-            .admission
-            .admit(&request.agent_id, idempotency_key, 0.0);
+        let (admission, _permit) = self.admission.admit(
+            &scoped_key(&tenant, &request.agent_id),
+            idempotency_key,
+            0.0,
+        );
         if admission.decision == AdmissionDecision::Rejected {
             self.traces.record(
                 self.span(&trace_id, &request, "admission", SpanKind::Gateway, started)
@@ -374,6 +404,7 @@ impl Gateway {
             output_tokens: request.expected_output_tokens,
             deadline_ms: request.deadline_ms,
             latency_weight: 0.00002,
+            tenant: tenant.clone(),
         };
         let route: Option<RouteDecision> = self.router.decide(&routing_request)?;
         if let Some(decision) = &route {
@@ -426,7 +457,10 @@ impl Gateway {
                 .input_tokens
                 .saturating_sub(decision.cached_tokens)
                 .saturating_add(request.expected_output_tokens);
-            if let Err(error) = self.budgets.check(&request.agent_id, billable, cost) {
+            if let Err(error) = self
+                .budgets
+                .check_for(&tenant, &request.agent_id, billable, cost)
+            {
                 self.metrics.bump_budget_rejection();
                 self.traces.record(
                     self.span(&trace_id, &request, "budget", SpanKind::Gateway, started)
@@ -478,7 +512,8 @@ impl Gateway {
                         if let Some(decision) = &route {
                             let cost = decision.estimated_input_cost_usd
                                 + decision.estimated_output_cost_usd;
-                            self.budgets.charge(
+                            self.budgets.charge_for(
+                                &tenant,
                                 &request.agent_id,
                                 response
                                     .usage
@@ -613,6 +648,7 @@ mod tests {
             expected_output_tokens: 256,
             deadline_ms: 4000,
             labels: Default::default(),
+            tenant: None,
             identity: None,
         }
     }
@@ -669,6 +705,7 @@ mod tests {
 
         let mut config = GatewayConfig::default();
         config.identity.require_identity = true;
+        config.tenants.allowed = vec!["acme".into()];
         config.budgets.insert(
             "agent:worker".into(),
             crate::budget::AgentBudget {

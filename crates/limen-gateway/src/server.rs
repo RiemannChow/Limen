@@ -81,6 +81,8 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<u64>,
     #[serde(default)]
     pub identity: Option<limen_core::Delegation>,
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 fn default_chat_model() -> String {
@@ -91,11 +93,15 @@ fn default_chat_model() -> String {
 pub struct CachePinRequest {
     pub prefix_hash: u64,
     pub model_id: String,
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 pub struct CacheInvalidateRequest {
     pub prefix_hash: u64,
+    #[serde(default)]
+    pub tenant: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -206,6 +212,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/usage", get(usage))
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
+        .route("/v1/tenants", get(tenant_stats))
         .route("/v1/identity/config", get(identity_config))
         .route("/v1/identity/verify", post(identity_verify))
         .route("/v1/identity/agent-cards", post(identity_sign))
@@ -272,6 +279,21 @@ async fn admission_stats(State(state): State<Shared>) -> Json<AdmissionStats> {
     Json(state.admission.stats())
 }
 
+async fn tenant_stats(State(state): State<Shared>) -> Json<JsonValue> {
+    let budgets: serde_json::Map<String, JsonValue> = state
+        .tenants
+        .tenants()
+        .into_iter()
+        .map(|tenant| (tenant.clone(), json!(state.budgets.snapshot_for(&tenant))))
+        .collect();
+    Json(json!({
+        "known": state.tenants.tenants(),
+        "requests": state.metrics.tenant_snapshot(),
+        "budgets": budgets,
+        "admission": state.admission.stats(),
+    }))
+}
+
 async fn invoke(
     State(state): State<Shared>,
     Json(request): Json<AgentRequest>,
@@ -315,6 +337,7 @@ async fn chat_completions(
         expected_output_tokens: request.max_tokens.unwrap_or(512),
         deadline_ms: 4_000,
         labels: std::collections::BTreeMap::new(),
+        tenant: request.tenant.clone(),
         identity: request.identity.clone(),
     };
     let response = state.invoke(agent_request)?;
@@ -549,14 +572,33 @@ async fn cache_pin(
     State(state): State<Shared>,
     Json(request): Json<CachePinRequest>,
 ) -> ApiResult<Json<KvPin>> {
-    Ok(Json(state.kv.pin(request.prefix_hash, &request.model_id)?))
+    let tenant = request
+        .tenant
+        .unwrap_or_else(|| crate::tenant::DEFAULT_TENANT.to_string());
+    if !state.tenants.allows(&tenant) {
+        return Err(LimenError::Denied(format!("unknown tenant `{tenant}`")).into());
+    }
+    Ok(Json(state.kv.pin_for(
+        &tenant,
+        request.prefix_hash,
+        &request.model_id,
+    )?))
 }
 
 async fn cache_invalidate(
     State(state): State<Shared>,
     Json(request): Json<CacheInvalidateRequest>,
-) -> Json<JsonValue> {
-    Json(json!({"removed": state.kv.invalidate(request.prefix_hash)}))
+) -> ApiResult<Json<JsonValue>> {
+    let tenant = request
+        .tenant
+        .unwrap_or_else(|| crate::tenant::DEFAULT_TENANT.to_string());
+    if !state.tenants.allows(&tenant) {
+        return Err(LimenError::Denied(format!("unknown tenant `{tenant}`")).into());
+    }
+    Ok(Json(json!({
+        "tenant": tenant,
+        "removed": state.kv.invalidate_for(&tenant, request.prefix_hash),
+    })))
 }
 
 async fn mcp_tools_list(
@@ -892,6 +934,108 @@ mod tests {
         assert!(!text.contains("withheld text"));
         assert!(text.contains("\"decision\":\"deny\""));
         assert!(text.contains("[BLOCKED]"));
+    }
+
+    #[tokio::test]
+    async fn tenants_have_isolated_traces_and_cache_pins() {
+        let mut config = GatewayConfig::default();
+        config.tenants.allowed = vec!["acme".into(), "beta".into()];
+        let state = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(state);
+        for tenant in ["acme", "beta"] {
+            let payload = json!({
+                "agent_id": "planner",
+                "session_id": format!("{tenant}-session"),
+                "intent": "weather",
+                "tenant": tenant,
+            });
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method("POST")
+                        .uri("/v1/invoke")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        let acme_trace = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/trace?tenant=acme")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(acme_trace.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let trace: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert!(trace["count"].as_u64().unwrap() > 0);
+        assert!(trace["spans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|span| span["attributes"]["tenant"] == "acme"));
+
+        let pin = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/cache/pin")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({"prefix_hash": 9001, "model_id": "gpt-4o-mini", "tenant": "acme"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(pin.status(), StatusCode::OK);
+        let invalidated = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/cache/invalidate")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        json!({"prefix_hash": 9001, "tenant": "beta"}).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(invalidated.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let result: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(result["removed"], 0);
+
+        let stats = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/tenants")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(stats.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let stats: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stats["requests"]["acme"], 1);
+        assert_eq!(stats["requests"]["beta"], 1);
     }
 
     #[tokio::test]

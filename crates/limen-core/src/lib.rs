@@ -147,6 +147,9 @@ pub struct AgentRequest {
     pub deadline_ms: u64,
     #[serde(default)]
     pub labels: BTreeMap<String, String>,
+    /// Requested tenant namespace. Must match the verified identity tenant.
+    #[serde(default)]
+    pub tenant: Option<String>,
     /// Verified workload identity. When absent the gateway falls back to the
     /// trusted `agent_id` string unless identity is required by config.
     #[serde(default)]

@@ -64,6 +64,7 @@ pub struct Metrics {
     real_cached_tokens: AtomicU64,
     budget_rejections: AtomicU64,
     usage: Mutex<BTreeMap<String, ModelUsageRaw>>,
+    tenant_requests: Mutex<BTreeMap<String, u64>>,
     started: Mutex<Option<Instant>>,
 }
 
@@ -77,6 +78,19 @@ impl Metrics {
 
     pub fn bump(counter: &AtomicU64) {
         counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub fn record_tenant(&self, tenant: &str) {
+        if let Ok(mut counts) = self.tenant_requests.lock() {
+            *counts.entry(tenant.to_string()).or_insert(0) += 1;
+        }
+    }
+
+    pub fn tenant_snapshot(&self) -> BTreeMap<String, u64> {
+        self.tenant_requests
+            .lock()
+            .map(|counts| counts.clone())
+            .unwrap_or_default()
     }
 
     pub fn get(counter: &AtomicU64) -> u64 {
@@ -187,6 +201,7 @@ impl Metrics {
         let mut lines = vec![
             "# TYPE limen_requests_total counter".to_string(),
             format!("limen_requests_total {}", Self::get(&self.requests)),
+            "# TYPE limen_tenant_requests_total counter".to_string(),
             "# TYPE limen_decisions_total counter".to_string(),
             format!(
                 "limen_decisions_total{{decision=\"allow\"}} {}",
@@ -246,6 +261,11 @@ impl Metrics {
             format!("limen_uptime_milliseconds {}", self.uptime_ms()),
         ];
 
+        for (tenant, count) in self.tenant_snapshot() {
+            lines.push(format!(
+                "limen_tenant_requests_total{{tenant=\"{tenant}\"}} {count}"
+            ));
+        }
         lines.push("# TYPE limen_model_requests_total counter".to_string());
         lines.push("# TYPE limen_model_tokens_total counter".to_string());
         lines.push("# TYPE limen_model_estimated_cost_usd counter".to_string());

@@ -1,5 +1,6 @@
 //! Per-agent budgets for token spend and estimated cost.
 
+use crate::tenant::scoped_key;
 use limen_core::{LimenError, Result};
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -31,13 +32,15 @@ impl BudgetLedger {
         }
     }
 
-    /// Fail closed when the next turn would exceed a configured limit.
-    pub fn check(&self, agent: &str, tokens: u64, cost_usd: f64) -> Result<()> {
-        let limit = match self.limits.get(agent) {
+    /// Tenant-scoped check. A limit may be configured with a scoped key
+    /// (`tenant::agent`) or as a plain agent id shared across tenants.
+    pub fn check_for(&self, tenant: &str, agent: &str, tokens: u64, cost_usd: f64) -> Result<()> {
+        let key = scoped_key(tenant, agent);
+        let limit = match self.limits.get(&key).or_else(|| self.limits.get(agent)) {
             Some(limit) => limit,
             None => return Ok(()),
         };
-        let used = self.snapshot_one(agent);
+        let used = self.snapshot_one(&key);
         let next_tokens = used.tokens.saturating_add(tokens);
         let next_cost = used.cost_usd + cost_usd;
         if next_tokens > limit.max_tokens || next_cost > limit.max_cost_usd {
@@ -49,12 +52,13 @@ impl BudgetLedger {
         Ok(())
     }
 
-    pub fn charge(&self, agent: &str, tokens: u64, cost_usd: f64) {
-        if !self.limits.contains_key(agent) {
+    pub fn charge_for(&self, tenant: &str, agent: &str, tokens: u64, cost_usd: f64) {
+        let key = scoped_key(tenant, agent);
+        if !self.limits.contains_key(&key) && !self.limits.contains_key(agent) {
             return;
         }
         if let Ok(mut used) = self.used.lock() {
-            let entry = used.entry(agent.to_string()).or_default();
+            let entry = used.entry(key).or_default();
             entry.tokens = entry.tokens.saturating_add(tokens);
             entry.cost_usd += cost_usd;
         }
@@ -75,6 +79,17 @@ impl BudgetLedger {
             .map(|used| used.clone())
             .unwrap_or_default()
     }
+
+    pub fn snapshot_for(&self, tenant: &str) -> BTreeMap<String, BudgetState> {
+        let prefix = format!("{tenant}::");
+        self.snapshot()
+            .into_iter()
+            .filter_map(|(key, state)| {
+                key.strip_prefix(&prefix)
+                    .map(|agent| (agent.to_string(), state))
+            })
+            .collect()
+    }
 }
 
 #[cfg(test)]
@@ -90,10 +105,10 @@ mod tests {
                 max_cost_usd: 1.0,
             },
         )]));
-        assert!(ledger.check("planner", 60, 0.2).is_ok());
-        ledger.charge("planner", 60, 0.2);
-        assert!(ledger.check("planner", 50, 0.1).is_err());
-        assert!(ledger.check("other", 10_000, 99.0).is_ok());
+        assert!(ledger.check_for("default", "planner", 60, 0.2).is_ok());
+        ledger.charge_for("default", "planner", 60, 0.2);
+        assert!(ledger.check_for("default", "planner", 50, 0.1).is_err());
+        assert!(ledger.check_for("default", "other", 10_000, 99.0).is_ok());
     }
 
     #[test]
@@ -105,7 +120,24 @@ mod tests {
                 max_cost_usd: 0.5,
             },
         )]));
-        assert!(ledger.check("spender", 10, 0.6).is_err());
+        assert!(ledger.check_for("default", "spender", 10, 0.6).is_err());
         assert!(ledger.snapshot().is_empty());
+    }
+
+    #[test]
+    fn tenant_budgets_are_independent() {
+        let ledger = BudgetLedger::new(BTreeMap::from([(
+            "acme::planner".to_string(),
+            AgentBudget {
+                max_tokens: 100,
+                max_cost_usd: 1.0,
+            },
+        )]));
+        assert!(ledger.check_for("acme", "planner", 60, 0.2).is_ok());
+        ledger.charge_for("acme", "planner", 60, 0.2);
+        assert!(ledger.check_for("acme", "planner", 60, 0.2).is_err());
+        assert!(ledger.check_for("beta", "planner", 10_000, 9.0).is_ok());
+        assert!(ledger.snapshot_for("acme").contains_key("planner"));
+        assert!(ledger.snapshot_for("beta").is_empty());
     }
 }

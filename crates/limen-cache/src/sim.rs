@@ -171,6 +171,7 @@ pub fn simulate(config: &SimConfig) -> SimulationReport {
             output_tokens,
             deadline_ms,
             latency_weight: config.latency_weight,
+            tenant: "default".to_string(),
         };
         if let Some(decision) = joint.decide(&request).expect("joint decision") {
             let joint_score = decision.estimated_input_cost_usd
