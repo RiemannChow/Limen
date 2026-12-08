@@ -65,6 +65,8 @@
   "cache_ttl_ms": 300000,
   "bus_capacity": 64,
   "journal_path": null,
+  "audit_log_path": null,
+  "audit_log_capacity": 5000,
   "trace_capacity": 20000,
   "tools": [
     {

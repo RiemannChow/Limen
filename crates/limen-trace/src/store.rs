@@ -4,6 +4,7 @@ use crate::learning::{build_report, LearningReport};
 use crate::{Span, SpanKind, SpanStatus};
 use limen_core::{LimenError, Result};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::RwLock;
 
@@ -105,7 +106,12 @@ impl TraceQuery {
 }
 
 pub struct TraceStore {
-    spans: RwLock<Vec<Span>>,
+    /// Ring of recent spans, oldest at the front.
+    ///
+    /// A `VecDeque` rather than a `Vec`: eviction happens on every record once
+    /// the store is full, and `Vec::remove(0)` shifts the entire ring — O(n) per
+    /// span at exactly the moment the gateway is busiest. `pop_front` is O(1).
+    spans: RwLock<VecDeque<Span>>,
     max_spans: usize,
     dropped: AtomicU64,
 }
@@ -113,7 +119,7 @@ pub struct TraceStore {
 impl TraceStore {
     pub fn new(max_spans: usize) -> Self {
         Self {
-            spans: RwLock::new(Vec::new()),
+            spans: RwLock::new(VecDeque::new()),
             max_spans: max_spans.max(1),
             dropped: AtomicU64::new(0),
         }
@@ -124,11 +130,11 @@ impl TraceStore {
             .spans
             .write()
             .map_err(|_| LimenError::Storage("trace lock poisoned".into()))?;
-        if spans.len() >= self.max_spans {
-            spans.remove(0);
+        while spans.len() >= self.max_spans {
+            spans.pop_front();
             self.dropped.fetch_add(1, Ordering::Relaxed);
         }
-        spans.push(span);
+        spans.push_back(span);
         Ok(())
     }
 
@@ -177,8 +183,9 @@ impl TraceStore {
     }
 
     pub fn learning_report(&self) -> LearningReport {
-        let spans = match self.spans.read() {
-            Ok(spans) => spans.clone(),
+        // Contiguous once, at report time, instead of paying for it per record.
+        let spans: Vec<Span> = match self.spans.read() {
+            Ok(spans) => spans.iter().cloned().collect(),
             Err(_) => return build_report(&[]),
         };
         build_report(&spans)
@@ -250,5 +257,28 @@ mod tests {
         assert_eq!(store.len(), 2);
         assert_eq!(store.dropped(), 3);
         assert_eq!(store.trace("t4").len(), 1);
+
+        // Order must survive eviction: the ring keeps insertion order, so the
+        // newest two come back oldest-first.
+        let kept = store.query(&TraceQuery::default());
+        let order: Vec<&str> = kept.iter().map(|span| span.trace_id.as_str()).collect();
+        assert_eq!(order, ["t3", "t4"]);
+    }
+
+    #[test]
+    fn eviction_stays_correct_past_the_capacity() {
+        // Regression guard for the O(n) `Vec::remove(0)` this replaced: a long
+        // run must not lose, duplicate or reorder anything.
+        let store = TraceStore::new(16);
+        for i in 0..1000 {
+            store
+                .record(span(&format!("t{i}"), "tool", SpanStatus::Ok))
+                .unwrap();
+        }
+        assert_eq!(store.len(), 16);
+        assert_eq!(store.dropped(), 984);
+        let kept = store.query(&TraceQuery::default());
+        assert_eq!(kept.first().unwrap().trace_id, "t984");
+        assert_eq!(kept.last().unwrap().trace_id, "t999");
     }
 }

@@ -315,6 +315,7 @@ fn protected_routes() -> Router<Shared> {
         .route("/v1/trace/signals", get(trace_signals))
         .route("/v1/audit/fuzz", post(audit_fuzz))
         .route("/v1/audit/policy", get(audit_policy))
+        .route("/v1/audit/trail", get(audit_trail))
         .route("/v1/audit/feedback", post(audit_feedback))
         .route("/v1/audit/eval", post(audit_eval))
         .route(
@@ -366,10 +367,20 @@ async fn ready(State(state): State<Shared>) -> impl IntoResponse {
 }
 
 async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
-    (
-        [("content-type", "text/plain; version=0.0.4")],
-        state.metrics.render(),
-    )
+    // The audit counters live on the trail itself, so they are appended here
+    // rather than duplicated into `Metrics` and left to drift.
+    let mut body = state.metrics.render();
+    body.push_str("# TYPE limen_audit_write_errors_total counter\n");
+    body.push_str(&format!(
+        "limen_audit_write_errors_total {}\n",
+        state.audit_trail.write_errors()
+    ));
+    body.push_str("# TYPE limen_audit_records_written_total counter\n");
+    body.push_str(&format!(
+        "limen_audit_records_written_total {}\n",
+        state.audit_trail.written()
+    ));
+    ([("content-type", "text/plain; version=0.0.4")], body)
 }
 
 async fn usage(State(state): State<Shared>) -> Json<UsageSnapshot> {
@@ -592,6 +603,27 @@ async fn trace_query(
 
 async fn trace_signals(State(state): State<Shared>) -> Json<LearningReport> {
     Json(state.traces.report())
+}
+
+#[derive(Debug, Deserialize)]
+pub struct TrailQuery {
+    pub limit: Option<usize>,
+}
+
+/// Recent decisions from the append-only audit trail, oldest first, plus the
+/// state of the file sink. Distinct from `/v1/trace`: traces are a bounded ring
+/// of spans, the trail is the durable record of verdicts.
+async fn audit_trail(
+    State(state): State<Shared>,
+    Query(query): Query<TrailQuery>,
+) -> Json<JsonValue> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
+    let entries = state.audit_trail.recent(limit);
+    Json(json!({
+        "entries": entries,
+        "count": entries.len(),
+        "status": state.audit_trail.status(),
+    }))
 }
 
 async fn audit_fuzz(
@@ -933,6 +965,90 @@ mod tests {
             let response = app.oneshot(get_req(uri)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri} should be public");
         }
+    }
+
+    #[tokio::test]
+    async fn audit_trail_endpoint_returns_recent_decisions() {
+        let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        let app = router(gateway.clone());
+
+        let empty = app
+            .clone()
+            .oneshot(get_req("/v1/audit/trail"))
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(empty.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["count"], 0);
+        assert_eq!(report["status"]["durable"], false);
+
+        let invoke = axum::http::Request::builder()
+            .method("POST")
+            .uri("/v1/invoke")
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                json!({
+                    "agent_id": "auditor",
+                    "session_id": "audit-1",
+                    "intent": "read the policy",
+                    "tool_calls": [],
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        assert_eq!(
+            app.clone().oneshot(invoke).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        let after = app
+            .oneshot(get_req("/v1/audit/trail?limit=10"))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(after.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(report["count"], 1);
+        assert_eq!(report["entries"][0]["agent_id"], "auditor");
+        assert_eq!(report["entries"][0]["decision"], "allow");
+        assert_eq!(report["entries"][0]["tenant"], "default");
+    }
+
+    #[tokio::test]
+    async fn audit_trail_endpoint_clamps_the_limit() {
+        let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        for _ in 0..3 {
+            gateway
+                .invoke(limen_core::AgentRequest {
+                    agent_id: "clamp".into(),
+                    session_id: "clamp-1".into(),
+                    intent: "noop".into(),
+                    tool_calls: Vec::new(),
+                    prompt_prefix: String::new(),
+                    input_tokens: 0,
+                    expected_output_tokens: 0,
+                    deadline_ms: 1000,
+                    labels: Default::default(),
+                    tenant: None,
+                    identity: None,
+                })
+                .unwrap();
+        }
+        let app = router(gateway);
+        let response = app
+            .oneshot(get_req("/v1/audit/trail?limit=0"))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: JsonValue = serde_json::from_slice(&body).unwrap();
+        // A limit of 0 must not mean "everything" or "nothing": it clamps to 1.
+        assert_eq!(report["count"], 1);
     }
 
     #[tokio::test]

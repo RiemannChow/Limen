@@ -165,6 +165,12 @@ pub struct GatewayConfig {
     pub bus_capacity: usize,
     #[serde(default)]
     pub journal_path: Option<String>,
+    /// Append-only JSONL audit trail. Unset keeps the trail in memory only.
+    #[serde(default)]
+    pub audit_log_path: Option<String>,
+    /// Depth of the in-memory audit ring backing `/v1/audit/trail`.
+    #[serde(default = "default_audit_log_capacity")]
+    pub audit_log_capacity: usize,
     #[serde(default = "default_trace_capacity")]
     pub trace_capacity: usize,
     #[serde(default)]
@@ -204,6 +210,9 @@ fn default_trace_capacity() -> usize {
 fn default_top_k() -> usize {
     6
 }
+fn default_audit_log_capacity() -> usize {
+    crate::auditlog::DEFAULT_CAPACITY
+}
 
 impl Default for GatewayConfig {
     fn default() -> Self {
@@ -214,6 +223,8 @@ impl Default for GatewayConfig {
             cache_ttl_ms: default_cache_ttl(),
             bus_capacity: default_bus_capacity(),
             journal_path: None,
+            audit_log_path: None,
+            audit_log_capacity: default_audit_log_capacity(),
             trace_capacity: default_trace_capacity(),
             tools: Vec::new(),
             top_k: default_top_k(),
@@ -276,6 +287,8 @@ impl GatewayConfig {
     /// | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
     /// | `LIMEN_TOP_K` | `top_k` |
     /// | `LIMEN_JOURNAL_PATH` | `journal_path` |
+    /// | `LIMEN_AUDIT_LOG_PATH` | `audit_log_path` |
+    /// | `LIMEN_AUDIT_LOG_CAPACITY` | `audit_log_capacity` |
     /// | `LIMEN_TLS_CERT` | `tls.cert_path` |
     /// | `LIMEN_TLS_KEY` | `tls.key_path` |
     /// | `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
@@ -331,6 +344,12 @@ impl GatewayConfig {
         if let Some(value) = get("LIMEN_JOURNAL_PATH") {
             self.journal_path = if value.is_empty() { None } else { Some(value) };
         }
+        if let Some(value) = get("LIMEN_AUDIT_LOG_PATH") {
+            self.audit_log_path = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_AUDIT_LOG_CAPACITY") {
+            self.audit_log_capacity = parse_usize("LIMEN_AUDIT_LOG_CAPACITY", &value)?;
+        }
         if let Some(value) = get("LIMEN_DRAIN_GRACE_MS") {
             self.runtime.drain_grace_ms = parse_u64("LIMEN_DRAIN_GRACE_MS", &value)?;
         }
@@ -373,6 +392,11 @@ impl GatewayConfig {
         }
         if self.top_k == 0 {
             return Err(LimenError::InvalidInput("top_k must be > 0".into()));
+        }
+        if self.audit_log_capacity == 0 {
+            return Err(LimenError::InvalidInput(
+                "audit_log_capacity must be > 0".into(),
+            ));
         }
         if let Some(models) = &self.models {
             if models.is_empty() {
@@ -640,6 +664,43 @@ mod tests {
         assert_eq!(tls.cert_path, "/etc/limen/cert.pem");
         assert_eq!(tls.key_path, "/etc/limen/key.pem");
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn audit_trail_path_and_capacity_come_from_the_environment() {
+        let mut config = GatewayConfig::default();
+        assert!(config.audit_log_path.is_none());
+        assert_eq!(config.audit_log_capacity, 5_000);
+
+        config
+            .apply_env_from(|key| match key {
+                "LIMEN_AUDIT_LOG_PATH" => Some("/var/log/limen/audit.jsonl".into()),
+                "LIMEN_AUDIT_LOG_CAPACITY" => Some("250".into()),
+                _ => None,
+            })
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(
+            config.audit_log_path.as_deref(),
+            Some("/var/log/limen/audit.jsonl")
+        );
+        assert_eq!(config.audit_log_capacity, 250);
+
+        // An empty value clears the path, which is how a deployment turns the
+        // file sink back off without editing the config file.
+        config
+            .apply_env_from(|key| (key == "LIMEN_AUDIT_LOG_PATH").then(String::new))
+            .unwrap();
+        assert!(config.audit_log_path.is_none());
+    }
+
+    #[test]
+    fn zero_audit_capacity_is_rejected() {
+        let config = GatewayConfig {
+            audit_log_capacity: 0,
+            ..GatewayConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

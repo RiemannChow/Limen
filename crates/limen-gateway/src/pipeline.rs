@@ -1,6 +1,7 @@
 //! The end-to-end execution boundary: audit -> tool surface -> route -> bus -> trace.
 
 use crate::admission::{AdmissionController, AdmissionDecision};
+use crate::auditlog::AuditTrail;
 use crate::budget::BudgetLedger;
 use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
@@ -37,6 +38,7 @@ pub struct Gateway {
     pub identity: Arc<IdentityAuthority>,
     pub tenants: Arc<TenantRegistry>,
     pub security: Arc<SecurityPolicy>,
+    pub audit_trail: Arc<AuditTrail>,
     pub readiness: Arc<Readiness>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
@@ -129,6 +131,10 @@ impl Gateway {
             allow_dev_signing: config.identity.allow_dev_signing,
             tenants: Arc::new(TenantRegistry::new(&config.tenants)),
             security: Arc::new(SecurityPolicy::new(&config.security)),
+            audit_trail: Arc::new(AuditTrail::new(
+                config.audit_log_path.as_deref(),
+                config.audit_log_capacity,
+            )?),
             readiness: Arc::new(Readiness::new()),
             upstream,
             top_k: config.top_k,
@@ -189,7 +195,48 @@ impl Gateway {
 
     /// Process one agent turn. The first denial/escalation short-circuits the
     /// pipeline: no model call, no delegation, no side effects.
-    pub fn invoke(&self, mut request: AgentRequest) -> Result<GatewayResponse> {
+    /// Run the pipeline and record the outcome in the audit trail.
+    ///
+    /// The trail is written by a wrapper rather than at each return site: there
+    /// are six ways out of the pipeline and a missing audit line is a compliance
+    /// hole, so the hook must not depend on someone remembering to add it.
+    pub fn invoke(&self, request: AgentRequest) -> Result<GatewayResponse> {
+        let agent_id = request.agent_id.clone();
+        let session_id = request.session_id.clone();
+        let tools: Vec<String> = request
+            .tool_calls
+            .iter()
+            .map(|call| call.tool.clone())
+            .collect();
+
+        let result = self.invoke_inner(request);
+        let entry = match &result {
+            Ok(response) => json!({
+                "trace_id": &response.trace_id,
+                "task_id": &response.task_id,
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "tenant": response.audit.get("tenant").cloned().unwrap_or(Json::Null),
+                "decision": &response.decision,
+                "reason": &response.reason,
+                "tools": tools,
+            }),
+            Err(error) => json!({
+                "trace_id": Json::Null,
+                "task_id": Json::Null,
+                "agent_id": agent_id,
+                "session_id": session_id,
+                "tenant": Json::Null,
+                "decision": "error",
+                "reason": error.to_string(),
+                "tools": tools,
+            }),
+        };
+        self.audit_trail.record(entry);
+        result
+    }
+
+    fn invoke_inner(&self, mut request: AgentRequest) -> Result<GatewayResponse> {
         let started = now_ms();
         let trace_id = format!(
             "tr-{}-{}",
@@ -273,7 +320,7 @@ impl Gateway {
                 reason: admission.reason.clone(),
                 active_tools: Vec::new(),
                 route: None,
-                audit: json!({"admission": &admission}),
+                audit: json!({"admission": &admission, "tenant": &tenant}),
                 upstream: None,
             });
         }
@@ -372,7 +419,7 @@ impl Gateway {
                 reason,
                 active_tools: Vec::new(),
                 route: None,
-                audit: json!({"verdicts": verdicts, "admission": &admission}),
+                audit: json!({"verdicts": verdicts, "admission": &admission, "tenant": &tenant}),
                 upstream: None,
             });
         }
@@ -457,7 +504,7 @@ impl Gateway {
                     reason,
                     active_tools: Vec::new(),
                     route: None,
-                    audit: json!({"verdicts": verdicts, "admission": &admission}),
+                    audit: json!({"verdicts": verdicts, "admission": &admission, "tenant": &tenant}),
                     upstream: None,
                 });
             }
@@ -483,7 +530,7 @@ impl Gateway {
                     reason: error.to_string(),
                     active_tools: Vec::new(),
                     route: None,
-                    audit: json!({"verdicts": verdicts, "admission": &admission}),
+                    audit: json!({"verdicts": verdicts, "admission": &admission, "tenant": &tenant}),
                     upstream: None,
                 });
             }
@@ -626,7 +673,7 @@ impl Gateway {
             route,
             audit: json!({
                 "verdicts": verdicts,
-                "admission": &admission,
+                "admission": &admission, "tenant": &tenant,
                 "backpressure": backpressure,
                 "identity": verified_identity
             }),
@@ -695,6 +742,62 @@ mod tests {
                 .load(std::sync::atomic::Ordering::Relaxed),
             1
         );
+    }
+
+    #[test]
+    fn every_decision_lands_in_the_audit_trail() {
+        let gateway = Gateway::new(&GatewayConfig::default()).unwrap();
+        let allowed = gateway
+            .invoke(request(Vec::new(), "summarise the release notes"))
+            .unwrap();
+        assert_eq!(allowed.decision, "allow");
+
+        // A denial and an escalation must be recorded just as faithfully: the
+        // trail is only useful if it holds the verdicts someone will contest.
+        let denied = gateway
+            .invoke(request(vec![ToolCall::new("delete_records")], "clean up"))
+            .unwrap();
+        assert_eq!(denied.decision, "deny");
+
+        let entries = gateway.audit_trail.recent(10);
+        assert_eq!(entries.len(), 2, "one entry per invocation");
+        let decisions: Vec<&str> = entries
+            .iter()
+            .map(|entry| entry["decision"].as_str().unwrap())
+            .collect();
+        assert!(decisions.contains(&"allow"));
+        assert!(decisions.contains(&"deny"));
+        for entry in &entries {
+            assert!(entry["trace_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("tr-")));
+            assert_eq!(entry["agent_id"], "planner");
+            assert_eq!(entry["session_id"], "session-1");
+            assert_eq!(entry["tenant"], "default");
+            assert!(entry["tools"].is_array());
+        }
+    }
+
+    #[test]
+    fn audit_trail_is_durable_when_a_path_is_configured() {
+        let path =
+            std::env::temp_dir().join(format!("limen-trail-pipeline-{}.jsonl", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = GatewayConfig {
+            audit_log_path: Some(path.to_string_lossy().to_string()),
+            ..GatewayConfig::default()
+        };
+        let gateway = Gateway::new(&config).unwrap();
+        gateway
+            .invoke(request(Vec::new(), "read the docs"))
+            .unwrap();
+        assert_eq!(gateway.audit_trail.written(), 1);
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        let line: Json = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["decision"], "allow");
+        assert!(line["trace_id"].as_str().unwrap().starts_with("tr-"));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

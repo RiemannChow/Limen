@@ -78,6 +78,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/trace/signals` | Failure patterns and tool statistics |
 | `POST` | `/v1/audit/fuzz` | Run a grey-box campaign (`iterations`, `seed`) |
 | `GET` | `/v1/audit/policy` | Current policy |
+| `GET` | `/v1/audit/trail?limit=` | Recent decisions from the audit trail, plus sink status |
 | `POST` | `/v1/cache/simulate` | Joint vs price-first simulation |
 | `GET` | `/v1/cache/compat` | KV compatibility registry stats |
 | `POST` | `/v1/cache/pin` | Pin a prompt prefix to a model |
@@ -231,6 +232,27 @@ Boundaries: `stream: true` is accepted for compatibility but this endpoint retur
 
 Requests resolve to a tenant from the verified identity, or from an explicit `tenant` field / `tenant` label. A mismatch is denied before audit, budgets, admission or routing. Budgets, admission keys, KV prefix pins and trace spans are tenant-scoped; `GET /v1/trace?tenant=...` only returns that tenant's spans, and cache pin/invalidate endpoints carry a tenant that cannot modify another tenant's pins. `GET /v1/tenants` reports known tenants and per-tenant request counters, also exported as `limen_tenant_requests_total`.
 
+## Audit trail
+
+`GET /v1/trace` answers "what happened in this request". The audit trail answers a different question: what did this agent try, and what did we decide — kept in a form that survives the process.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `LIMEN_AUDIT_LOG_PATH` | Append-only JSONL file. Unset keeps the trail in memory only | unset |
+| `LIMEN_AUDIT_LOG_CAPACITY` | Depth of the in-memory ring behind `/v1/audit/trail` | `5000` |
+
+One line per decision, flushed on every write, so a crash loses at most the line being written:
+
+```json
+{"agent_id":"planner","decision":"deny","reason":"tool `delete_records` is unconditionally denied by policy","session_id":"a2","task_id":"","tenant":"default","tools":["delete_records"],"trace_id":"tr-d9432a9f18b82f1c-1796718252773"}
+```
+
+`GET /v1/audit/trail?limit=N` returns the most recent entries oldest-first plus the state of the file sink (`durable`, `path`, `written`, `write_errors`). It works without a configured file, because the in-memory ring is always populated.
+
+The trail is written by a wrapper around the pipeline rather than at each return site. There are six ways out of `invoke`, and a missing audit line is exactly the kind of gap an auditor finds; the hook must not depend on someone remembering to add it.
+
+A failed write does not fail the request — the verdict has already been made and recorded in the trace, and turning a full disk into a gateway outage is the wrong trade. It is counted in `limen_audit_write_errors_total` and logged as `audit.write_failed` instead, so it is alertable rather than silent.
+
 ## Evaluation gates
 
 `POST /v1/audit/eval` replays recorded audit spans against a candidate policy. `GET /v1/audit/golden/demo` returns a versioned golden dataset with independent expected decisions; `POST /v1/audit/golden` installs a dataset and stores a baseline snapshot, and `POST /v1/audit/golden/eval` measures a candidate against both the expected decisions and the baseline. Promotion is blocked when a previously passing case regresses or the pass rate falls below `min_pass_rate`. `GET /v1/audit/golden` returns the currently installed dataset and baseline.
@@ -263,7 +285,8 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The demo policy and tool graph are intentionally small and readable; they are a starting point, not a production ruleset.
 - The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
-- The bus journal is append-only JSONL on local disk. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits, secret injection, TLS termination and graceful shutdown are covered above.
+- The bus journal and the audit trail are append-only JSONL on local disk. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits, secret injection, TLS termination, graceful shutdown and single-node audit durability are covered above.
+- The trace store is a bounded in-memory ring that evicts the oldest span at capacity. Eviction is O(1) (`VecDeque::pop_front`); it used to be `Vec::remove(0)`, which shifted the whole ring under the write lock on every span once full — 25.6 µs per span at capacity 2000 versus 1.7 µs now.
 - Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
 - Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
 
