@@ -17,6 +17,9 @@ pub struct TraceQuery {
     pub session_id: Option<String>,
     #[serde(default)]
     pub tool: Option<String>,
+    /// Tenant namespace recorded on the span.
+    #[serde(default)]
+    pub tenant: Option<String>,
     #[serde(default)]
     pub status: Option<SpanStatus>,
     #[serde(default)]
@@ -57,6 +60,11 @@ impl TraceQuery {
         }
         if let Some(tool) = &self.tool {
             if span.tool.as_deref() != Some(tool.as_str()) {
+                return false;
+            }
+        }
+        if let Some(tenant) = &self.tenant {
+            if span.attributes.get("tenant").map(String::as_str) != Some(tenant.as_str()) {
                 return false;
             }
         }

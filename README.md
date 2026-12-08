@@ -95,6 +95,10 @@ The second call is denied even though its own payload is harmless: from that sta
 
 Boundaries: `stream: true` is accepted for compatibility but this endpoint returns a single JSON response. For incremental tool-call auditing use `/v1/stream/events` (caller-supplied events), or `POST /v1/upstream/stream` to proxy a real OpenAI-compatible SSE stream. The SSE endpoint audits each completed tool call before forwarding its frame: denied or paused frames are withheld, and a `limen.verdict` event is emitted for every audited decision. Prompt token counts are a `len/4` approximation unless an upstream adapter reports real usage. MCP tool discovery and A2A task/bus endpoints follow their own shapes and are not wrapped by this compatibility endpoint.
 
+## Tenant isolation
+
+Requests resolve to a tenant from the verified identity, or from an explicit `tenant` field / `tenant` label. A mismatch is denied before audit, budgets, admission or routing. Budgets, admission keys, KV prefix pins and trace spans are tenant-scoped; `GET /v1/trace?tenant=...` only returns that tenant's spans, and cache pin/invalidate endpoints carry a tenant that cannot modify another tenant's pins. `GET /v1/tenants` reports known tenants and per-tenant request counters, also exported as `limen_tenant_requests_total`.
+
 ## Evaluation gates
 
 `POST /v1/audit/eval` replays recorded audit spans against a candidate policy. `GET /v1/audit/golden/demo` returns a versioned golden dataset with independent expected decisions; `POST /v1/audit/golden` installs a dataset and stores a baseline snapshot, and `POST /v1/audit/golden/eval` measures a candidate against both the expected decisions and the baseline. Promotion is blocked when a previously passing case regresses or the pass rate falls below `min_pass_rate`. `GET /v1/audit/golden` returns the currently installed dataset and baseline.

@@ -12,6 +12,7 @@ mod pipeline;
 mod server;
 mod sse;
 mod stream;
+mod tenant;
 mod upstream;
 
 use clap::{Parser, Subcommand};

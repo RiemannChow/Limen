@@ -38,6 +38,12 @@ pub struct RoutingRequest {
     /// Penalty for missing the latency target, in USD per millisecond.
     #[serde(default = "default_latency_weight")]
     pub latency_weight: f64,
+    #[serde(default = "default_tenant")]
+    pub tenant: String,
+}
+
+fn default_tenant() -> String {
+    "default".to_string()
 }
 
 fn default_latency_weight() -> f64 {
@@ -52,6 +58,7 @@ impl Default for RoutingRequest {
             output_tokens: 512,
             deadline_ms: 4000,
             latency_weight: default_latency_weight(),
+            tenant: default_tenant(),
         }
     }
 }
@@ -126,8 +133,11 @@ impl Router {
         let all_families = self.families();
         let pinned = self
             .registry
-            .pinned_model(request.prefix_hash)
-            .filter(|_| self.registry.pin_is_current(request.prefix_hash));
+            .pinned_model_for(&request.tenant, request.prefix_hash)
+            .filter(|_| {
+                self.registry
+                    .pin_is_current_for(&request.tenant, request.prefix_hash)
+            });
         let mut candidates: Vec<Candidate> = Vec::new();
 
         for model in &self.models {
@@ -381,6 +391,7 @@ mod tests {
                 output_tokens: 200,
                 deadline_ms: 300,
                 latency_weight: 0.001,
+                tenant: default_tenant(),
             })
             .unwrap()
             .expect("decision");
@@ -399,6 +410,7 @@ mod tests {
                 output_tokens: 100,
                 deadline_ms: 10_000,
                 latency_weight: 0.0,
+                tenant: default_tenant(),
             })
             .unwrap()
             .expect("decision");
@@ -434,6 +446,7 @@ mod tests {
                 output_tokens: 100,
                 deadline_ms: 10_000,
                 latency_weight: 0.0,
+                tenant: default_tenant(),
             })
             .unwrap()
             .expect("decision");

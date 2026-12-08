@@ -12,6 +12,7 @@ use std::path::Path;
 
 use crate::admission::AdmissionConfig;
 use crate::budget::AgentBudget;
+use crate::tenant::TenantConfig;
 use crate::upstream::UpstreamConfig;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -79,6 +80,8 @@ pub struct GatewayConfig {
     pub admission: AdmissionConfig,
     #[serde(default)]
     pub identity: IdentityConfig,
+    #[serde(default)]
+    pub tenants: TenantConfig,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -113,6 +116,7 @@ impl Default for GatewayConfig {
             budgets: BTreeMap::new(),
             admission: AdmissionConfig::default(),
             identity: IdentityConfig::default(),
+            tenants: TenantConfig::default(),
         }
     }
 }
@@ -153,6 +157,16 @@ impl GatewayConfig {
         if self.identity.max_delegation_depth == 0 {
             return Err(LimenError::InvalidInput(
                 "max_delegation_depth must be > 0".into(),
+            ));
+        }
+        if self
+            .tenants
+            .allowed
+            .iter()
+            .any(|tenant| tenant.trim().is_empty())
+        {
+            return Err(LimenError::InvalidInput(
+                "tenant ids must not be empty".into(),
             ));
         }
         Ok(())
