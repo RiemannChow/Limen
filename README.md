@@ -27,6 +27,8 @@ cargo run -p limen-gateway -- simulate --requests 4096
 cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
 ```
 
+`--listen` also reads `LIMEN_LISTEN`.
+
 Then open **http://127.0.0.1:8080/** for the built-in interactive test console. It is a single self-contained HTML page served by the gateway with no external assets, and it exercises the same HTTP endpoints as any client: one-click allow / deny / escalation demos, a live decision pipeline, a trace-driven span waterfall, the agent fleet overview, semantic fuzzing, MCP tool search, A2A bus backpressure and replay, trace queries, learning signals and cache simulation.
 
 With a custom policy/model/tool set:
@@ -89,6 +91,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/agents` | Per-agent fleet overview: requests, allow/deny/escalate, denial rate, tokens, cost, last active |
 | `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
+| `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
 
 ## Security boundary
 
@@ -123,6 +126,9 @@ Credentials and secrets do not have to live in the JSON file. Every setting has 
 | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
 | `LIMEN_TOP_K` | `top_k` |
 | `LIMEN_JOURNAL_PATH` | `journal_path` |
+| `LIMEN_TLS_CERT` | `tls.cert_path` |
+| `LIMEN_TLS_KEY` | `tls.key_path` |
+| `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
 
 A production-shaped start, with the console still open for operators but every API call authenticated:
 
@@ -143,6 +149,27 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 ```
 
 The console stays usable with auth on: the header carries a credential chip that stores the token in `sessionStorage` and sends it as `Authorization: Bearer` on every console request. Without a token the chip reads `未鉴权` and a rejected call points at it instead of failing silently.
+
+## Transport and lifecycle
+
+Two runtime concerns that are invisible until they hurt: traffic crossing the network in plaintext, and a process that cannot be restarted without dropping in-flight requests.
+
+**TLS termination** is in-process. Point `tls.cert_path` / `tls.key_path` at a PEM chain and key and the listener becomes HTTPS; without them it stays plaintext, and Limen warns at startup if the listen address is not loopback. TLS 1.3 and HTTP/2 are negotiated through rustls with the `ring` provider — the same crypto implementation the identity HMACs already use, so there is one crypto stack rather than two.
+
+**Graceful shutdown** runs on `SIGTERM` or `Ctrl-C` in two phases:
+
+1. `/readyz` flips to `503 {"status":"draining"}` while `/healthz` keeps returning `200`. The listener keeps accepting for `runtime.drain_grace_ms` (default 2s), which is the window a load balancer gets to notice.
+2. The listener closes and in-flight requests get up to 20s to finish.
+
+That ordering is the point: `/healthz` says "the process is alive", `/readyz` says "send me traffic". Conflating them is what turns a rolling restart into a burst of client errors.
+
+```bash
+export LIMEN_LISTEN=0.0.0.0:8443
+export LIMEN_TLS_CERT=/etc/limen/cert.pem
+export LIMEN_TLS_KEY=/etc/limen/key.pem
+export LIMEN_DRAIN_GRACE_MS=5000
+cargo run -p limen-gateway -- serve
+```
 
 ## Fleet observability
 
@@ -190,7 +217,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The demo policy and tool graph are intentionally small and readable; they are a starting point, not a production ruleset.
 - The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
-- The bus journal is append-only JSONL on local disk. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits and secret injection are covered by the security boundary above.
+- The bus journal is append-only JSONL on local disk. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits, secret injection, TLS termination and graceful shutdown are covered above.
 - Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
 - Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
 

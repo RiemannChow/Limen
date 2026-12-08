@@ -10,6 +10,7 @@ mod fleet;
 mod golden;
 mod metrics;
 mod pipeline;
+mod runtime;
 mod security;
 mod server;
 mod sse;
@@ -40,7 +41,7 @@ struct Cli {
 enum Commands {
     /// Start the HTTP gateway.
     Serve {
-        #[arg(long, default_value = "127.0.0.1:8080")]
+        #[arg(long, default_value = "127.0.0.1:8080", env = "LIMEN_LISTEN")]
         listen: String,
         #[arg(long)]
         config: Option<String>,
@@ -72,12 +73,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     match cli.command {
         Commands::Serve { listen, config } => {
             let config = load_config(config)?;
+            // Must run before any rustls config is built.
+            runtime::install_crypto_provider();
             let gateway = Arc::new(Gateway::new(&config)?);
+            let readiness = gateway.readiness.clone();
             let app = server::router(gateway);
-            let listener = tokio::net::TcpListener::bind(&listen).await?;
-            println!("Limen listening on http://{listen}");
+            let scheme = if config.tls.is_some() {
+                "https"
+            } else {
+                "http"
+            };
+            println!("Limen listening on {scheme}://{listen}");
             println!("{}", describe_security(&config));
-            axum::serve(listener, app).await?;
+            if config.tls.is_none() && !runtime::is_loopback(&listen) {
+                eprintln!(
+                    "warning: serving plaintext HTTP on a non-loopback address; \
+                     set tls.cert_path/tls.key_path (LIMEN_TLS_CERT/LIMEN_TLS_KEY) \
+                     or terminate TLS in front of Limen"
+                );
+            }
+            runtime::serve(
+                &listen,
+                app,
+                config.tls.as_ref(),
+                readiness,
+                std::time::Duration::from_millis(config.runtime.drain_grace_ms),
+            )
+            .await?;
         }
         Commands::Fuzz { iterations, seed } => {
             let config = FuzzConfig {
@@ -124,8 +146,12 @@ fn describe_security(config: &GatewayConfig) -> String {
             config.security.rate_limit_rps, config.security.rate_limit_burst
         )
     };
+    let transport = match &config.tls {
+        Some(tls) => format!("tls on (cert {})", tls.cert_path),
+        None => "tls off (plaintext http)".to_string(),
+    };
     format!(
-        "security: auth {auth}; body<={} bytes; concurrency<={}; rate {rate}",
+        "security: auth {auth}; body<={} bytes; concurrency<={}; rate {rate}; {transport}",
         config.security.max_body_bytes, config.security.max_concurrency
     )
 }

@@ -231,6 +231,7 @@ pub fn router(state: Shared) -> Router {
         .route("/", get(console))
         .route("/console", get(console))
         .route("/healthz", get(health))
+        .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
         .merge(protected)
         .with_state(state)
@@ -287,6 +288,21 @@ async fn health(State(state): State<Shared>) -> Json<JsonValue> {
         "modules": ["limen-audit", "limen-cache", "limen-mcp", "limen-bus", "limen-trace"],
         "tools": state.registry.len(),
     }))
+}
+
+/// Readiness probe. Distinguishes "alive but draining" from "ready", so a
+/// rolling restart removes the instance from rotation before the listener
+/// closes instead of letting clients discover it through timeouts.
+async fn ready(State(state): State<Shared>) -> impl IntoResponse {
+    if state.readiness.is_ready() {
+        (StatusCode::OK, Json(json!({"status": "ready"}))).into_response()
+    } else {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({"status": "draining"})),
+        )
+            .into_response()
+    }
 }
 
 async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
@@ -857,6 +873,36 @@ mod tests {
             let response = app.oneshot(get_req(uri)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri} should be public");
         }
+    }
+
+    #[tokio::test]
+    async fn readyz_flips_to_503_while_draining() {
+        let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        let readiness = gateway.readiness.clone();
+        let app = router(gateway);
+
+        let ready = app.clone().oneshot(get_req("/readyz")).await.unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(ready.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<JsonValue>(&body).unwrap()["status"],
+            "ready"
+        );
+
+        // Readiness must also be reachable without a credential, otherwise a
+        // load balancer cannot poll it.
+        readiness.begin_drain();
+        let draining = app.oneshot(get_req("/readyz")).await.unwrap();
+        assert_eq!(draining.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(draining.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<JsonValue>(&body).unwrap()["status"],
+            "draining"
+        );
     }
 
     #[tokio::test]

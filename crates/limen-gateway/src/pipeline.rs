@@ -6,6 +6,7 @@ use crate::config::GatewayConfig;
 use crate::feedback::PolicyFeedback;
 use crate::golden::GoldenStore;
 use crate::metrics::Metrics;
+use crate::runtime::Readiness;
 use crate::security::SecurityPolicy;
 use crate::tenant::{scoped_key, TenantRegistry};
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
@@ -36,6 +37,7 @@ pub struct Gateway {
     pub identity: Arc<IdentityAuthority>,
     pub tenants: Arc<TenantRegistry>,
     pub security: Arc<SecurityPolicy>,
+    pub readiness: Arc<Readiness>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub top_k: usize,
@@ -127,6 +129,7 @@ impl Gateway {
             allow_dev_signing: config.identity.allow_dev_signing,
             tenants: Arc::new(TenantRegistry::new(&config.tenants)),
             security: Arc::new(SecurityPolicy::new(&config.security)),
+            readiness: Arc::new(Readiness::new()),
             upstream,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,

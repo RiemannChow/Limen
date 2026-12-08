@@ -119,6 +119,38 @@ impl Default for SecurityConfig {
     }
 }
 
+/// In-process TLS termination. Absent means plaintext HTTP, which is fine on a
+/// loopback demo and wrong behind a public listener.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsConfig {
+    /// PEM certificate chain, leaf first.
+    pub cert_path: String,
+    /// PEM private key matching the leaf certificate.
+    pub key_path: String,
+}
+
+/// Shutdown timing.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RuntimeConfig {
+    /// Milliseconds between flipping `/readyz` to "draining" and closing the
+    /// listener. This is the window a load balancer gets to notice the instance
+    /// is leaving, so it should be at least one probe interval.
+    #[serde(default = "default_drain_grace_ms")]
+    pub drain_grace_ms: u64,
+}
+
+fn default_drain_grace_ms() -> u64 {
+    2_000
+}
+
+impl Default for RuntimeConfig {
+    fn default() -> Self {
+        Self {
+            drain_grace_ms: default_drain_grace_ms(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GatewayConfig {
     #[serde(default)]
@@ -149,6 +181,10 @@ pub struct GatewayConfig {
     pub identity: IdentityConfig,
     #[serde(default)]
     pub security: SecurityConfig,
+    #[serde(default)]
+    pub tls: Option<TlsConfig>,
+    #[serde(default)]
+    pub runtime: RuntimeConfig,
     #[serde(default)]
     pub tenants: TenantConfig,
 }
@@ -186,6 +222,8 @@ impl Default for GatewayConfig {
             admission: AdmissionConfig::default(),
             identity: IdentityConfig::default(),
             security: SecurityConfig::default(),
+            tls: None,
+            runtime: RuntimeConfig::default(),
             tenants: TenantConfig::default(),
         }
     }
@@ -238,6 +276,9 @@ impl GatewayConfig {
     /// | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
     /// | `LIMEN_TOP_K` | `top_k` |
     /// | `LIMEN_JOURNAL_PATH` | `journal_path` |
+    /// | `LIMEN_TLS_CERT` | `tls.cert_path` |
+    /// | `LIMEN_TLS_KEY` | `tls.key_path` |
+    /// | `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
     pub fn apply_env_from<F>(&mut self, lookup: F) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
@@ -289,6 +330,34 @@ impl GatewayConfig {
         }
         if let Some(value) = get("LIMEN_JOURNAL_PATH") {
             self.journal_path = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_DRAIN_GRACE_MS") {
+            self.runtime.drain_grace_ms = parse_u64("LIMEN_DRAIN_GRACE_MS", &value)?;
+        }
+        // TLS needs both halves; a lone path is a configuration error, not a
+        // silent fallback to plaintext.
+        match (get("LIMEN_TLS_CERT"), get("LIMEN_TLS_KEY")) {
+            (Some(cert), Some(key)) => {
+                self.tls = if cert.is_empty() && key.is_empty() {
+                    None
+                } else {
+                    Some(TlsConfig {
+                        cert_path: cert,
+                        key_path: key,
+                    })
+                };
+            }
+            (Some(cert), None) if !cert.is_empty() => {
+                return Err(LimenError::InvalidInput(
+                    "LIMEN_TLS_CERT is set but LIMEN_TLS_KEY is missing".into(),
+                ));
+            }
+            (None, Some(key)) if !key.is_empty() => {
+                return Err(LimenError::InvalidInput(
+                    "LIMEN_TLS_KEY is set but LIMEN_TLS_CERT is missing".into(),
+                ));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -366,6 +435,19 @@ impl GatewayConfig {
                 "security.rate_limit_burst must be > 0 when rate_limit_rps is set".into(),
             ));
         }
+        if let Some(tls) = &self.tls {
+            if tls.cert_path.trim().is_empty() || tls.key_path.trim().is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "tls.cert_path and tls.key_path must both be set".into(),
+                ));
+            }
+        }
+        // A typo here would otherwise stall every deploy for hours.
+        if self.runtime.drain_grace_ms > 300_000 {
+            return Err(LimenError::InvalidInput(
+                "runtime.drain_grace_ms must be <= 300000 (5 minutes)".into(),
+            ));
+        }
         if self
             .tenants
             .allowed
@@ -400,6 +482,14 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 
 fn parse_usize(key: &str, value: &str) -> Result<usize> {
     value.trim().parse::<usize>().map_err(|_| {
+        LimenError::InvalidInput(format!(
+            "{key} must be a non-negative integer, got {value:?}"
+        ))
+    })
+}
+
+fn parse_u64(key: &str, value: &str) -> Result<u64> {
+    value.trim().parse::<u64>().map_err(|_| {
         LimenError::InvalidInput(format!(
             "{key} must be a non-negative integer, got {value:?}"
         ))
@@ -523,5 +613,55 @@ mod tests {
         assert_eq!(security.rate_limit_rps, 0);
         assert!(security.public_paths.contains(&"/healthz".to_string()));
         assert!(!security.public_paths.contains(&"/v1/invoke".to_string()));
+    }
+
+    #[test]
+    fn tls_is_opt_in_and_requires_both_halves() {
+        assert!(GatewayConfig::default().tls.is_none());
+
+        let mut config = GatewayConfig::default();
+        // A lone cert path must be an error, never a silent fallback to HTTP.
+        let error = config
+            .apply_env_from(|key| {
+                (key == "LIMEN_TLS_CERT").then(|| "/etc/limen/cert.pem".to_string())
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("LIMEN_TLS_KEY"), "{error}");
+
+        config
+            .apply_env_from(|key| match key {
+                "LIMEN_TLS_CERT" => Some("/etc/limen/cert.pem".into()),
+                "LIMEN_TLS_KEY" => Some("/etc/limen/key.pem".into()),
+                _ => None,
+            })
+            .unwrap();
+        let tls = config.tls.clone().unwrap();
+        assert_eq!(tls.cert_path, "/etc/limen/cert.pem");
+        assert_eq!(tls.key_path, "/etc/limen/key.pem");
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn drain_grace_is_bounded() {
+        let mut config = GatewayConfig::default();
+        assert_eq!(config.runtime.drain_grace_ms, 2_000);
+        config
+            .apply_env_from(|key| (key == "LIMEN_DRAIN_GRACE_MS").then(|| "999999".to_string()))
+            .unwrap();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("drain_grace_ms"), "{error}");
+    }
+
+    #[test]
+    fn blank_tls_paths_are_rejected() {
+        let config = GatewayConfig {
+            tls: Some(TlsConfig {
+                cert_path: "  ".into(),
+                key_path: "/etc/limen/key.pem".into(),
+            }),
+            ..GatewayConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 }

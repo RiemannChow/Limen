@@ -27,6 +27,8 @@ cargo run -p limen-gateway -- simulate --requests 4096
 cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
 ```
 
+`--listen` 同样读取 `LIMEN_LISTEN`。
+
 然后打开 **http://127.0.0.1:8080/** 使用内置的交互式测试控制台。它是一个由网关自身提供的单文件自包含 HTML 页面，不依赖任何外部资源，调用的就是任意客户端会用的同一套 HTTP 端点：一键放行 / 拒绝 / 升级演示、实时决策管线、trace 驱动的 span 瀑布图、Agent 舰队总览、语义模糊测试、MCP 工具检索、A2A 总线背压与回放、trace 查询、学习信号与缓存模拟。
 
 使用自定义策略 / 模型 / 工具集：
@@ -89,6 +91,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/agents` | 按 Agent 的舰队总览：请求数、允许/拒绝/升级、拒绝率、token、成本、最近活跃 |
 | `GET` | `/v1/usage` | token 与估算成本合计，以及按模型拆分 |
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
+| `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
 
 ## 安全边界
 
@@ -123,6 +126,9 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
 | `LIMEN_TOP_K` | `top_k` |
 | `LIMEN_JOURNAL_PATH` | `journal_path` |
+| `LIMEN_TLS_CERT` | `tls.cert_path` |
+| `LIMEN_TLS_KEY` | `tls.key_path` |
+| `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
 
 一个生产形态的启动方式：控制台对运维仍然开放，但每个 API 调用都需鉴权：
 
@@ -143,6 +149,27 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 ```
 
 开启鉴权后控制台仍然可用：页头有一个凭据按钮，把 token 存进 `sessionStorage`，并在每次控制台请求上作为 `Authorization: Bearer` 发送。没有 token 时按钮显示 `未鉴权`，被拒绝的调用会指向它，而不是静默失败。
+
+## 传输与生命周期
+
+两件在出事之前看不见的运行时问题：流量以明文穿过网络，以及进程重启时必然丢掉在飞请求。
+
+**TLS 终止**在进程内完成。把 `tls.cert_path` / `tls.key_path` 指向 PEM 证书链与私钥，监听器就变成 HTTPS；不配则保持明文，并且当监听地址不是环回地址时启动会打警告。TLS 1.3 与 HTTP/2 通过 rustls 的 `ring` provider 协商——和身份 HMAC 用的是同一套密码学实现，只保留一条密码学栈而不是两条。
+
+**优雅关闭**在 `SIGTERM` 或 `Ctrl-C` 时分两阶段执行：
+
+1. `/readyz` 翻成 `503 {"status":"draining"}`，而 `/healthz` 继续返回 `200`。监听器在 `runtime.drain_grace_ms`（默认 2 秒）内继续接受连接，这段窗口就是留给负载均衡器察觉的时间。
+2. 监听器关闭，在飞请求最多再获得 20 秒完成。
+
+这个顺序才是重点：`/healthz` 说的是"进程还活着"，`/readyz` 说的是"把流量发给我"。把两者混为一谈，正是滚动重启变成一片客户端错误的根本原因。
+
+```bash
+export LIMEN_LISTEN=0.0.0.0:8443
+export LIMEN_TLS_CERT=/etc/limen/cert.pem
+export LIMEN_TLS_KEY=/etc/limen/key.pem
+export LIMEN_DRAIN_GRACE_MS=5000
+cargo run -p limen-gateway -- serve
+```
 
 ## Agent 舰队可观测性
 
@@ -190,7 +217,7 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 - demo 策略与工具图刻意做得小而可读，是起点，不是生产规则集。
 - MCP 检索的稠密侧是确定性特征哈希，不是学习出来的 embedding。它零依赖、可替换；RRF 层与具体模型无关。
 - KV 模拟使用合成 Zipf 局部性与近似成本/延迟模型。真实部署需要来自你服务栈的实测预填充速率、迁移成本和缓存兼容性。
-- 总线日志是本地磁盘上的 append-only JSONL。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额与密钥注入已由上面的安全边界覆盖。
+- 总线日志是本地磁盘上的 append-only JSONL。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额、密钥注入、TLS 终止与优雅关闭已由上面两节覆盖。
 - Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
 - 因此 token 监测记录的是调用方声明的 `input_tokens` / `expected_output_tokens`，以及来自 KV 决策表的 `cached_tokens`。成本按 `ModelSpec` 单价估算。这个版本没有分词器，也不校验上游用量；接入服务栈时，用适配器把真实 `usage` 喂进 `Metrics::record_usage`。
 

@@ -23,10 +23,14 @@ serde_json = "1"
 thiserror = "2"
 tokio = { version = "1", features = ["full"] }
 axum = "0.8"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", features = ["derive", "env"] }
 ureq = { version = "2", features = ["json"] }
 ring = "0.17"
 futures-core = "0.3"
+# TLS termination without pulling a C crypto build: rustls with the `ring`
+# provider, which the workspace already links for HMAC.
+axum-server = { version = "0.7", default-features = false, features = ["tls-rustls-no-provider"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 limen-core = { path = "crates/limen-core" }
 limen-audit = { path = "crates/limen-audit" }

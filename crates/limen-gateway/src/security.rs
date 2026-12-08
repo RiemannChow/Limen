@@ -31,9 +31,9 @@ use std::time::Instant;
 use crate::config::SecurityConfig;
 use crate::pipeline::Gateway;
 
-/// Routes reachable without a credential: liveness, metrics, and the static
-/// console shell. Everything else is protected.
-pub const DEFAULT_PUBLIC_PATHS: [&str; 4] = ["/", "/console", "/healthz", "/metrics"];
+/// Routes reachable without a credential: liveness, readiness, metrics, and the
+/// static console shell. Everything else is protected.
+pub const DEFAULT_PUBLIC_PATHS: [&str; 5] = ["/", "/console", "/healthz", "/readyz", "/metrics"];
 
 /// Header accepted in addition to `Authorization: Bearer <token>`.
 pub const TOKEN_HEADER: &str = "x-limen-token";

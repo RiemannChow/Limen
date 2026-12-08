@@ -88,5 +88,9 @@
     "max_concurrency": 512,
     "rate_limit_rps": 0,
     "rate_limit_burst": 0
+  },
+  "tls": null,
+  "runtime": {
+    "drain_grace_ms": 2000
   }
 }
