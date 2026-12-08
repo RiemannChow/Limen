@@ -14,6 +14,7 @@ limen-cache.workspace = true
 limen-mcp.workspace = true
 limen-bus.workspace = true
 limen-trace.workspace = true
+ring.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true

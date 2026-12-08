@@ -656,6 +656,7 @@ dependencies = [
  "limen-core",
  "limen-mcp",
  "limen-trace",
+ "ring",
  "rustls",
  "serde",
  "serde_json",

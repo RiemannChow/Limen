@@ -23,7 +23,8 @@ use axum::http::{header, HeaderMap, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
-use serde_json::json;
+use ring::digest;
+use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -126,6 +127,36 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
         diff |= a ^ b;
     }
     diff == 0
+}
+
+/// Actor written to change-audit records.
+///
+/// The raw credential is never stored. When auth is enabled, only a credential
+/// that passed `SecurityPolicy::accepts` is reduced to a truncated SHA-256
+/// fingerprint, so the trail can answer "who" without becoming a second secret
+/// store. With auth disabled the caller is recorded as anonymous; a presented
+/// token may still be fingerprinted, but is explicitly marked unauthenticated.
+pub fn audit_actor(policy: &SecurityPolicy, headers: &HeaderMap) -> Value {
+    match presented_token(headers) {
+        Some(token) if !policy.require_auth || policy.accepts(token) => json!({
+            "kind": "credential",
+            "fingerprint": token_fingerprint(token),
+            "authenticated": policy.require_auth,
+        }),
+        _ => json!({
+            "kind": "anonymous",
+            "authenticated": false,
+        }),
+    }
+}
+
+fn token_fingerprint(token: &str) -> String {
+    let sum = digest::digest(&digest::SHA256, token.trim().as_bytes());
+    sum.as_ref()
+        .iter()
+        .take(8)
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
 }
 
 /// Pull the presented credential out of the request headers.
@@ -351,5 +382,38 @@ mod tests {
         for _ in 0..1000 {
             assert!(policy.try_acquire());
         }
+    }
+
+    #[test]
+    fn audit_actor_records_a_fingerprint_and_never_the_token() {
+        let policy = policy(config_with_token("s3cret-audit-token"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer s3cret-audit-token"),
+        );
+
+        let actor = audit_actor(&policy, &headers);
+        assert_eq!(actor["kind"], "credential");
+        assert_eq!(actor["authenticated"], true);
+        assert_eq!(actor["fingerprint"].as_str().unwrap().len(), 16);
+        assert!(!actor.to_string().contains("s3cret-audit-token"));
+
+        headers.clear();
+        let anonymous = audit_actor(&policy, &headers);
+        assert_eq!(anonymous["kind"], "anonymous");
+        assert_eq!(anonymous["authenticated"], false);
+    }
+
+    #[test]
+    fn audit_actor_rejects_an_unknown_credential() {
+        let policy = policy(config_with_token("s3cret"));
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer wrong"),
+        );
+        let actor = audit_actor(&policy, &headers);
+        assert_eq!(actor["kind"], "anonymous");
     }
 }

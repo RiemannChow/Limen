@@ -212,6 +212,7 @@ impl Gateway {
         let result = self.invoke_inner(request);
         let entry = match &result {
             Ok(response) => json!({
+                "kind": "decision",
                 "trace_id": &response.trace_id,
                 "task_id": &response.task_id,
                 "agent_id": agent_id,
@@ -222,6 +223,7 @@ impl Gateway {
                 "tools": tools,
             }),
             Err(error) => json!({
+                "kind": "decision",
                 "trace_id": Json::Null,
                 "task_id": Json::Null,
                 "agent_id": agent_id,

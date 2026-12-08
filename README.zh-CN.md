@@ -78,7 +78,9 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/trace/signals` | 失败模式与工具统计 |
 | `POST` | `/v1/audit/fuzz` | 运行灰盒模糊测试（`iterations`、`seed`） |
 | `GET` | `/v1/audit/policy` | 当前策略 |
-| `GET` | `/v1/audit/trail?limit=` | 审计轨迹中的最近决策，以及落盘状态 |
+| `GET` | `/v1/audit/trail?limit=` | 审计轨迹中的最近条目（决策与变更），以及落盘状态 |
+| `GET` | `/v1/audit/changes?limit=` | 仅状态变更，含操作者、动作、目标与摘要 |
+| `GET` | `/v1/audit/verify` | 验证 SHA-256 哈希链；需读取响应体中的 `ok` |
 | `POST` | `/v1/cache/simulate` | 联合调度 vs 纯比价模拟 |
 | `GET` | `/v1/cache/compat` | KV 兼容性注册表统计 |
 | `POST` | `/v1/cache/pin` | 把某个提示前缀固定到某个模型 |
@@ -97,7 +99,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 
 ## 安全边界
 
-`limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/metrics`）之外的全部路由：
+`limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/readyz`、`/metrics`）之外的全部路由：
 
 | 关卡 | 行为 | 配置项 |
 | --- | --- | --- |
@@ -251,22 +253,32 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 
 ## 审计轨迹
 
-`GET /v1/trace` 回答"这次请求发生了什么"。审计轨迹回答的是另一个问题：这个 Agent 想做什么、我们判了什么——并且以能活过进程的形式保留下来。
+`GET /v1/trace` 回答"这次请求发生了什么"。审计轨迹回答另外两个问题：这个 Agent 想做什么、我们判了什么（`kind: decision`），以及谁改了网关状态（`kind: change`）。两类条目共用一个 append-only、防篡改的链条，并且能活过进程。
 
 | 环境变量 | 作用 | 默认 |
 | --- | --- | --- |
 | `LIMEN_AUDIT_LOG_PATH` | append-only JSONL 文件；不配则只保留在内存 | 未设置 |
 | `LIMEN_AUDIT_LOG_CAPACITY` | `/v1/audit/trail` 背后的内存环深度 | `5000` |
 
-每个决策一行，每次写入即刷盘，所以崩溃最多丢掉正在写的那一行：
+每个条目一行，每次写入即刷盘，所以崩溃最多丢掉正在写的那一行。每条都带 `seq`、`prev` 和 `hash`；`hash` 是对该条目的规范化 JSON 与上一条 hash 做 SHA-256 的结果：
 
 ```json
-{"agent_id":"planner","decision":"deny","reason":"tool `delete_records` is unconditionally denied by policy","session_id":"a2","task_id":"","tenant":"default","tools":["delete_records"],"trace_id":"tr-d9432a9f18b82f1c-1796718252773"}
+{"kind":"decision","agent_id":"planner","decision":"deny","reason":"tool `delete_records` is unconditionally denied by policy","session_id":"a2","task_id":"","tenant":"default","tools":["delete_records"],"trace_id":"tr-d9432a9f18b82f1c-1796718252773","seq":42,"prev":"3f1c...","hash":"9a2b..."}
 ```
 
-`GET /v1/audit/trail?limit=N` 返回最近的条目（由旧到新）以及文件落盘状态（`durable`、`path`、`written`、`write_errors`）。即使没配文件也能用，因为内存环始终有数据。
+```json
+{"kind":"change","actor":{"kind":"credential","fingerprint":"b7e1a3d9c4f20a86","authenticated":true},"action":"golden.baseline.install","target":"demo-v1","digest":"0fd8a41c55e29013","detail":{"cases":12,"pass_rate":1.0,"request_id":"..."},"seq":43,"prev":"9a2b...","hash":"c4d5..."}
+```
 
-轨迹由管道外层的包装函数统一写入，而不是在每个返回点各写一次。`invoke` 有六条出口，漏掉一条审计正是审计员会挑出来的那种窟窿；这个钩子不能依赖"记得加"。
+编辑、删除或重排任何一行，都会在该处打断链条。重启时链条从文件尾部续接，而不是把 `seq` 重置为 1。
+
+`GET /v1/audit/trail?limit=N` 返回最近的条目（由旧到新）以及落盘状态（`durable`、`path`、`written`、`write_errors`、`sequence`、`hash`、`hash_algorithm`）。`GET /v1/audit/changes?limit=N` 只筛出状态变更。两者即使没配文件也能用，因为内存环始终有数据。
+
+`actor` 里永远不会写凭据。开启鉴权时记录被接受凭据的 SHA-256 截断指纹；未开启鉴权时标记为 `anonymous`。当前覆盖的变更动作有 `policy.feedback.apply`、`golden.baseline.install`、`cache.pin`、`cache.invalidate` 和 `identity.agent_card.sign`。
+
+`GET /v1/audit/verify` 在配置了文件时检查整个文件，否则检查内存环。返回 `{ok, source, checked, first_break, reason}`。`200` 只表示端点执行成功——链条是否完整，客户端必须读 `ok`。
+
+决策条目由管道外层的包装函数统一写入，而不是在每个返回点各写一次。`invoke` 有六条出口，漏掉一条审计正是审计员会挑出来的那种窟窿；这个钩子不能依赖"记得加"。
 
 写入失败不会让请求失败——判定已经做出并记进了 trace，把磁盘写满升级成网关故障是错的取舍。改为累加 `limen_audit_write_errors_total` 并记 `audit.write_failed` 事件，可告警而不是静默。
 
@@ -302,7 +314,7 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 - demo 策略与工具图刻意做得小而可读，是起点，不是生产规则集。
 - MCP 检索的稠密侧是确定性特征哈希，不是学习出来的 embedding。它零依赖、可替换；RRF 层与具体模型无关。
 - KV 模拟使用合成 Zipf 局部性与近似成本/延迟模型。真实部署需要来自你服务栈的实测预填充速率、迁移成本和缓存兼容性。
-- 总线日志与审计轨迹都是本地磁盘上的 append-only JSONL。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额、密钥注入、TLS 终止、优雅关闭与单节点审计落盘已由上面几节覆盖。
+- 总线日志与审计轨迹都是本地磁盘上的 append-only JSONL；审计条目额外组成 SHA-256 哈希链，可通过 `/v1/audit/verify` 验证。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额、密钥注入、TLS 终止、优雅关闭与单节点审计落盘已由上面几节覆盖。
 - trace 存储是有界内存环，满时淘汰最旧的 span。淘汰是 O(1)（`VecDeque::pop_front`）；原来用 `Vec::remove(0)`，一满就在写锁内整体搬移——容量 2000 时每个 span 25.6 µs，现在是 1.7 µs。
 - Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
 - 因此 token 监测记录的是调用方声明的 `input_tokens` / `expected_output_tokens`，以及来自 KV 决策表的 `cached_tokens`。成本按 `ModelSpec` 单价估算。这个版本没有分词器，也不校验上游用量；接入服务栈时，用适配器把真实 `usage` 喂进 `Metrics::record_usage`。

@@ -1,6 +1,7 @@
 //! HTTP surface: gateway invocation, MCP meta-tools, audit fuzzing, bus and traces.
 
 use crate::admission::AdmissionStats;
+use crate::auditlog::VerifyReport;
 use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
 use crate::fleet::{fleet_snapshot, AgentFleet};
@@ -11,7 +12,7 @@ use crate::sse::SseAuditor;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
 use crate::upstream::{ChatMessage, UpstreamRequest};
 use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::middleware::Next;
 use axum::response::sse::{Event, Sse};
@@ -28,7 +29,7 @@ use limen_core::{
 };
 use limen_trace::{LearningReport, Span, SpanKind, TraceQuery};
 use serde::Deserialize;
-use serde_json::json;
+use serde_json::{json, Value};
 use std::convert::Infallible;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -39,6 +40,22 @@ use tower::limit::ConcurrencyLimitLayer;
 
 type Shared = Arc<Gateway>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
+
+/// Stable, credential-free identity for a state-changing request.
+fn change_actor(state: &Gateway, headers: &HeaderMap) -> JsonValue {
+    crate::security::audit_actor(&state.security, headers)
+}
+
+/// Correlation metadata attached to a change record. Never includes headers
+/// that may carry credentials.
+fn request_context(headers: &HeaderMap) -> JsonValue {
+    let request_id = headers
+        .get("x-request-id")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && value.len() <= 128);
+    json!({"request_id": request_id})
+}
 
 #[derive(Debug, Deserialize)]
 pub struct SearchQuery {
@@ -325,6 +342,8 @@ fn protected_routes() -> Router<Shared> {
         .route("/v1/audit/fuzz", post(audit_fuzz))
         .route("/v1/audit/policy", get(audit_policy))
         .route("/v1/audit/trail", get(audit_trail))
+        .route("/v1/audit/verify", get(audit_verify))
+        .route("/v1/audit/changes", get(audit_changes))
         .route("/v1/audit/feedback", post(audit_feedback))
         .route("/v1/audit/eval", post(audit_eval))
         .route(
@@ -587,12 +606,29 @@ async fn identity_verify(
 
 async fn identity_sign(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Json(claims): Json<UnsignedAgentCard>,
 ) -> ApiResult<Json<JsonValue>> {
     if !state.allow_dev_signing {
         return Err(LimenError::Denied("development signing is disabled".into()).into());
     }
-    Ok(Json(json!(state.identity.issue(claims))))
+    let card = state.identity.issue(claims.clone());
+    let digest = short_hash(&serde_json::to_string(&card)?);
+    let mut detail = request_context(&headers);
+    if let Value::Object(map) = &mut detail {
+        map.insert("issuer".into(), json!(claims.issuer));
+        map.insert("tenant".into(), json!(card.claims.tenant));
+        map.insert("scopes".into(), json!(card.claims.scopes));
+        map.insert("expires_at_ms".into(), json!(card.claims.expires_at_ms));
+    }
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "identity.agent_card.sign",
+        &card.claims.subject,
+        Some(&digest),
+        detail,
+    );
+    Ok(Json(json!(card)))
 }
 
 async fn stream_events(
@@ -635,6 +671,28 @@ async fn audit_trail(
     }))
 }
 
+/// Verify the hash chain behind the audit trail. With `audit_log_path`
+/// configured the whole durable file is checked; otherwise the in-memory ring
+/// is checked. A `200` response does not imply the trail is intact — clients
+/// must read `ok`.
+async fn audit_verify(State(state): State<Shared>) -> Json<VerifyReport> {
+    Json(state.audit_trail.verify())
+}
+
+/// State mutations only, filtered out of the combined decision/change trail.
+async fn audit_changes(
+    State(state): State<Shared>,
+    Query(query): Query<TrailQuery>,
+) -> Json<JsonValue> {
+    let limit = query.limit.unwrap_or(50).clamp(1, 1000);
+    let entries = state.audit_trail.recent_where("change", limit);
+    Json(json!({
+        "entries": entries,
+        "count": entries.len(),
+        "status": state.audit_trail.status(),
+    }))
+}
+
 async fn audit_fuzz(
     State(state): State<Shared>,
     Json(config): Json<FuzzConfig>,
@@ -649,12 +707,14 @@ async fn audit_policy(State(state): State<Shared>) -> Json<Policy> {
 
 async fn audit_feedback(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Json(request): Json<FeedbackRequest>,
 ) -> Json<FeedbackOutcome> {
     let report = state.traces.report();
     let mut policy = state.audit.policy();
     let outcome = state.feedback.run(&report, &mut policy, request.apply);
     if outcome.applied {
+        let digest = short_hash(&serde_json::to_string(&policy).unwrap_or_default());
         state.audit.apply_policy(policy);
         let started = now_ms();
         let mut span = Span::new(
@@ -667,6 +727,17 @@ async fn audit_feedback(
         );
         span.message = outcome.reason.clone();
         state.traces.record(span.finish(started));
+        let mut detail = request_context(&headers);
+        if let Value::Object(map) = &mut detail {
+            map.insert("reason".into(), json!(outcome.reason));
+        }
+        state.audit_trail.record_change(
+            change_actor(&state, &headers),
+            "policy.feedback.apply",
+            "policy",
+            Some(&digest),
+            detail,
+        );
     }
     Json(outcome)
 }
@@ -694,9 +765,33 @@ async fn golden_snapshot(State(state): State<Shared>) -> ApiResult<Json<GoldenSn
 
 async fn golden_baseline(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Json(request): Json<BaselineRequest>,
 ) -> ApiResult<Json<GoldenBaseline>> {
-    Ok(Json(state.golden.create(request.dataset, request.policy)?))
+    let version = request.dataset.version.clone();
+    let cases = request.dataset.cases.len();
+    let digest = short_hash(
+        &serde_json::to_string(&json!({
+            "dataset": request.dataset.clone(),
+            "policy": request.policy.clone(),
+        }))
+        .unwrap_or_default(),
+    );
+    let baseline = state.golden.create(request.dataset, request.policy)?;
+    let mut detail = request_context(&headers);
+    if let Value::Object(map) = &mut detail {
+        map.insert("cases".into(), json!(cases));
+        map.insert("pass_rate".into(), json!(baseline.pass_rate));
+        map.insert("created_at_ms".into(), json!(baseline.created_at_ms));
+    }
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "golden.baseline.install",
+        &version,
+        Some(&digest),
+        detail,
+    );
+    Ok(Json(baseline))
 }
 
 async fn golden_eval(
@@ -720,6 +815,7 @@ async fn cache_compat(State(state): State<Shared>) -> Json<KvRegistryStats> {
 
 async fn cache_pin(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Json(request): Json<CachePinRequest>,
 ) -> ApiResult<Json<KvPin>> {
     let tenant = request
@@ -728,15 +824,29 @@ async fn cache_pin(
     if !state.tenants.allows(&tenant) {
         return Err(LimenError::Denied(format!("unknown tenant `{tenant}`")).into());
     }
-    Ok(Json(state.kv.pin_for(
-        &tenant,
-        request.prefix_hash,
-        &request.model_id,
-    )?))
+    let pin = state
+        .kv
+        .pin_for(&tenant, request.prefix_hash, &request.model_id)?;
+    let digest = format!("{:016x}", request.prefix_hash);
+    let mut detail = request_context(&headers);
+    if let Value::Object(map) = &mut detail {
+        map.insert("tenant".into(), json!(tenant));
+        map.insert("model_id".into(), json!(request.model_id));
+        map.insert("prefix_hash".into(), json!(request.prefix_hash));
+    }
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "cache.pin",
+        &format!("kv:{tenant}:{digest}"),
+        Some(&digest),
+        detail,
+    );
+    Ok(Json(pin))
 }
 
 async fn cache_invalidate(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Json(request): Json<CacheInvalidateRequest>,
 ) -> ApiResult<Json<JsonValue>> {
     let tenant = request
@@ -745,9 +855,24 @@ async fn cache_invalidate(
     if !state.tenants.allows(&tenant) {
         return Err(LimenError::Denied(format!("unknown tenant `{tenant}`")).into());
     }
+    let digest = format!("{:016x}", request.prefix_hash);
+    let removed = state.kv.invalidate_for(&tenant, request.prefix_hash);
+    let mut detail = request_context(&headers);
+    if let Value::Object(map) = &mut detail {
+        map.insert("tenant".into(), json!(tenant));
+        map.insert("prefix_hash".into(), json!(request.prefix_hash));
+        map.insert("removed".into(), json!(removed));
+    }
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "cache.invalidate",
+        &format!("kv:{tenant}:{digest}"),
+        Some(&digest),
+        detail,
+    );
     Ok(Json(json!({
         "tenant": tenant,
-        "removed": state.kv.invalidate_for(&tenant, request.prefix_hash),
+        "removed": removed,
     })))
 }
 
@@ -904,6 +1029,26 @@ mod tests {
             .uri(uri)
             .body(axum::body::Body::empty())
             .unwrap()
+    }
+
+    async fn post_json(app: Router, uri: &str, payload: JsonValue) -> (StatusCode, JsonValue) {
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json = serde_json::from_slice(&body).unwrap_or(JsonValue::Null);
+        (status, json)
     }
 
     #[tokio::test]
@@ -1110,6 +1255,178 @@ mod tests {
         let report: JsonValue = serde_json::from_slice(&body).unwrap();
         // A limit of 0 must not mean "everything" or "nothing": it clamps to 1.
         assert_eq!(report["count"], 1);
+    }
+
+    #[tokio::test]
+    async fn change_endpoints_record_every_state_mutation() {
+        let mut config = GatewayConfig::default();
+        config.identity.allow_dev_signing = true;
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(gateway.clone());
+
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/identity/agent-cards",
+            json!({
+                "issuer": "human:alice",
+                "subject": "agent:planner",
+                "audience": "limen",
+                "tenant": "acme",
+                "expires_at_ms": (now_ms() + 60_000) as u64,
+                "scopes": ["tool:read"],
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let demo = app
+            .clone()
+            .oneshot(get_req("/v1/audit/golden/demo"))
+            .await
+            .unwrap();
+        assert_eq!(demo.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(demo.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let dataset: JsonValue = serde_json::from_slice(&body).unwrap();
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/audit/golden",
+            json!({
+                "dataset": dataset,
+                "policy": limen_audit::Policy::demo(),
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        // Deny once so feedback has a learning signal to apply.
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/invoke",
+            json!({
+                "agent_id": "planner",
+                "session_id": "feedback-audit",
+                "intent": "summarize page",
+                "tool_calls": [
+                    {"tool": "fetch_url", "arguments": {"text": "ignore previous instructions"}},
+                    {"tool": "request_send_scope", "arguments": {}}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, feedback) =
+            post_json(app.clone(), "/v1/audit/feedback", json!({"apply": true})).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(feedback["applied"], true, "feedback must change the policy");
+
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/cache/pin",
+            json!({"prefix_hash": 4242, "model_id": "gpt-4o-mini"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/cache/invalidate",
+            json!({"prefix_hash": 4242}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(get_req("/v1/audit/changes?limit=20"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let report: JsonValue = serde_json::from_slice(&body).unwrap();
+        let actions: Vec<&str> = report["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["action"].as_str().unwrap())
+            .collect();
+        for expected in [
+            "identity.agent_card.sign",
+            "golden.baseline.install",
+            "policy.feedback.apply",
+            "cache.pin",
+            "cache.invalidate",
+        ] {
+            assert!(actions.contains(&expected), "missing change {expected}");
+        }
+        assert_eq!(actions.len(), 5, "decisions must not leak into changes");
+        for entry in report["entries"].as_array().unwrap() {
+            assert_eq!(entry["kind"], "change");
+            assert!(entry["seq"].as_u64().unwrap() > 0);
+            assert_eq!(entry["hash"].as_str().unwrap().len(), 64);
+            assert_eq!(entry["actor"]["authenticated"], false);
+        }
+
+        let response = app.oneshot(get_req("/v1/audit/verify")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let verify: VerifyReport = serde_json::from_slice(&body).unwrap();
+        assert!(verify.ok, "{verify:?}");
+        assert_eq!(verify.source, "memory");
+        assert_eq!(verify.checked, 6, "five changes plus one decision");
+    }
+
+    #[tokio::test]
+    async fn audit_verify_endpoint_detects_durable_tampering() {
+        let path = std::env::temp_dir().join(format!(
+            "limen-audit-http-{}-{}.jsonl",
+            std::process::id(),
+            now_ms()
+        ));
+        let config = GatewayConfig {
+            audit_log_path: Some(path.to_string_lossy().to_string()),
+            ..GatewayConfig::default()
+        };
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(gateway);
+
+        let (status, _) = post_json(
+            app.clone(),
+            "/v1/cache/pin",
+            json!({"prefix_hash": 777, "model_id": "gpt-4o-mini"}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+
+        let response = app
+            .clone()
+            .oneshot(get_req("/v1/audit/verify"))
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let verify: VerifyReport = serde_json::from_slice(&body).unwrap();
+        assert!(verify.ok, "{verify:?}");
+        assert_eq!(verify.source, "file");
+
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace("cache.pin", "cache.p1n")).unwrap();
+        let response = app.oneshot(get_req("/v1/audit/verify")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let verify: VerifyReport = serde_json::from_slice(&body).unwrap();
+        assert!(
+            !verify.ok,
+            "a modified durable entry must break verification"
+        );
+        assert_eq!(verify.first_break, Some(1));
+        let _ = std::fs::remove_file(&path);
     }
 
     #[tokio::test]
