@@ -274,7 +274,16 @@ async fn access_log(State(state): State<Shared>, request: Request, next: Next) -
 
     let mut response = next.run(request).await;
     let status = response.status().as_u16();
-    let duration_ms = started.elapsed().as_millis() as u64;
+    let elapsed = started.elapsed();
+    let duration_ms = elapsed.as_millis() as u64;
+
+    // Recorded here rather than in the handlers so rejections are included: a
+    // P99 made only of successful requests hides the slow failure path.
+    state.metrics.latency.observe(
+        &crate::metrics::route_label(&path),
+        &crate::metrics::status_class(status),
+        elapsed.as_secs_f64() * 1_000.0,
+    );
 
     if let Ok(value) = HeaderValue::from_str(&request_id) {
         response.headers_mut().insert("x-request-id", value);
@@ -965,6 +974,58 @@ mod tests {
             let response = app.oneshot(get_req(uri)).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{uri} should be public");
         }
+    }
+
+    #[tokio::test]
+    async fn metrics_expose_request_latency_histograms() {
+        let app = test_router();
+        for _ in 0..3 {
+            let response = app.clone().oneshot(get_req("/v1/usage")).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        // A rejected request gets a series too: P99 must include the failure path.
+        let app2 = router_with({
+            let mut config = GatewayConfig::default();
+            config.security.require_auth = true;
+            config.security.tokens = vec!["t".into()];
+            config
+        });
+        assert_eq!(
+            app2.oneshot(get_req("/v1/usage")).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+
+        let response = app.oneshot(get_req("/metrics")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("limen_http_request_duration_ms_bucket{"));
+        assert!(text.contains("route=\"/v1/usage\",status=\"2xx\",le=\"+Inf\"} 3"));
+        assert!(text.contains("limen_http_request_duration_ms_count{"));
+        assert!(
+            !text.contains("route=\"/metrics\""),
+            "scrapes must not pollute the series"
+        );
+    }
+
+    #[tokio::test]
+    async fn metrics_expose_401_latencies_separately() {
+        let app = router_with(guarded_config());
+        assert_eq!(
+            app.clone()
+                .oneshot(get_req("/v1/usage"))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = app.oneshot(get_req("/metrics")).await.unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        assert!(text.contains("route=\"/v1/usage\",status=\"4xx\",le=\"+Inf\"} 1"));
     }
 
     #[tokio::test]

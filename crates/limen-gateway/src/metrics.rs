@@ -1,4 +1,5 @@
-//! Lightweight Prometheus-style counters plus per-model token usage accounting.
+//! Lightweight Prometheus-style metrics: counters, latency histograms, and
+//! per-model token usage accounting.
 //!
 //! Usage is recorded from the gateway's own joint routing decisions. The gateway
 //! does not proxy an upstream model in this version, so token counts are the
@@ -7,7 +8,7 @@
 use serde::Serialize;
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 #[derive(Debug, Clone, Default)]
@@ -46,6 +47,191 @@ pub struct UsageSnapshot {
     pub by_model: BTreeMap<String, ModelUsage>,
 }
 
+/// Bucket upper bounds in milliseconds, roughly log-spaced.
+///
+/// The top bound is 10s: anything slower than that is a timeout, and finer
+/// resolution there would not change an alert. Averages hide the tail, which is
+/// why these exist at all — a gateway that is fine on average and terrible at
+/// P99 is a gateway that pages someone at 3am.
+pub const LATENCY_BUCKETS_MS: [u64; 13] = [
+    1, 2, 5, 10, 25, 50, 100, 250, 500, 1_000, 2_500, 5_000, 10_000,
+];
+
+/// One labelled latency series: per-bucket counts plus sum and count.
+///
+/// Recording is lock-free. Callers hold a read lock only long enough to clone
+/// the `Arc`, so a scrape cannot stall the request path.
+#[derive(Debug)]
+pub struct Histogram {
+    buckets: [AtomicU64; LATENCY_BUCKETS_MS.len()],
+    count: AtomicU64,
+    /// Sum in microseconds: integers avoid the rounding drift of a float sum,
+    /// and millisecond resolution is too coarse for a sub-millisecond p50.
+    sum_micros: AtomicU64,
+}
+
+impl Default for Histogram {
+    fn default() -> Self {
+        Self {
+            buckets: std::array::from_fn(|_| AtomicU64::new(0)),
+            count: AtomicU64::new(0),
+            sum_micros: AtomicU64::new(0),
+        }
+    }
+}
+
+impl Histogram {
+    pub fn observe(&self, millis: f64) {
+        let millis = millis.max(0.0);
+        self.count.fetch_add(1, Ordering::Relaxed);
+        self.sum_micros
+            .fetch_add((millis * 1_000.0).round() as u64, Ordering::Relaxed);
+        // Non-cumulative storage; the renderer accumulates. Incrementing every
+        // bucket at or above the sample would cost 13 atomics per request.
+        if let Some(index) = LATENCY_BUCKETS_MS
+            .iter()
+            .position(|bound| millis <= *bound as f64)
+        {
+            self.buckets[index].fetch_add(1, Ordering::Relaxed);
+        }
+        // Samples above the last bound only bump count and sum, which is exactly
+        // how the implicit `+Inf` bucket works.
+    }
+
+    pub fn count(&self) -> u64 {
+        self.count.load(Ordering::Relaxed)
+    }
+
+    pub fn sum_millis(&self) -> f64 {
+        self.sum_micros.load(Ordering::Relaxed) as f64 / 1_000.0
+    }
+
+    /// Cumulative bucket counts, ending with the implicit `+Inf`.
+    fn cumulative(&self) -> Vec<u64> {
+        let mut running = 0;
+        let mut out = Vec::with_capacity(LATENCY_BUCKETS_MS.len() + 1);
+        for bucket in &self.buckets {
+            running += bucket.load(Ordering::Relaxed);
+            out.push(running);
+        }
+        out.push(self.count());
+        out
+    }
+}
+
+/// All latency series, keyed by `route|status_class`.
+#[derive(Debug, Default)]
+pub struct LatencyHistograms {
+    series: RwLock<BTreeMap<String, Arc<Histogram>>>,
+}
+
+impl LatencyHistograms {
+    pub fn observe(&self, route: &str, status_class: &str, millis: f64) {
+        let key = format!("{route}|{status_class}");
+        let existing = self
+            .series
+            .read()
+            .ok()
+            .and_then(|series| series.get(&key).cloned());
+        let histogram = match existing {
+            Some(histogram) => histogram,
+            None => {
+                let mut series = match self.series.write() {
+                    Ok(series) => series,
+                    Err(poisoned) => poisoned.into_inner(),
+                };
+                series
+                    .entry(key)
+                    .or_insert_with(|| Arc::new(Histogram::default()))
+                    .clone()
+            }
+        };
+        histogram.observe(millis);
+    }
+
+    pub fn render(&self, name: &str, out: &mut String) {
+        let series = match self.series.read() {
+            Ok(series) => series,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if series.is_empty() {
+            return;
+        }
+        out.push_str(&format!("# TYPE {name} histogram\n"));
+        for (key, histogram) in series.iter() {
+            let (route, status) = key.split_once('|').unwrap_or((key.as_str(), ""));
+            let route = escape_label(route);
+            let labels = format!("route=\"{route}\",status=\"{status}\"");
+            let cumulative = histogram.cumulative();
+            for (index, bound) in LATENCY_BUCKETS_MS.iter().enumerate() {
+                out.push_str(&format!(
+                    "{name}_bucket{{{labels},le=\"{bound}\"}} {}\n",
+                    cumulative[index]
+                ));
+            }
+            out.push_str(&format!(
+                "{name}_bucket{{{labels},le=\"+Inf\"}} {}\n",
+                cumulative[LATENCY_BUCKETS_MS.len()]
+            ));
+            out.push_str(&format!(
+                "{name}_sum{{{labels}}} {:.3}\n",
+                histogram.sum_millis()
+            ));
+            out.push_str(&format!("{name}_count{{{labels}}} {}\n", histogram.count()));
+        }
+    }
+}
+
+/// Collapse a request path into a bounded label.
+///
+/// Label cardinality is the classic way to kill a Prometheus instance: a raw
+/// path would create a new series per task id. Static segments survive, segments
+/// that look like ids become `{id}`, and a path with
+/// more than six segments collapses the tail into `{rest}`.
+pub fn route_label(path: &str) -> String {
+    if path == "/" {
+        return "/".to_string();
+    }
+    let mut kept: Vec<String> = Vec::new();
+    for segment in path.trim_start_matches('/').split('/') {
+        if segment.is_empty() {
+            continue;
+        }
+        if kept.len() == 6 {
+            kept.push("{rest}".to_string());
+            break;
+        }
+        // A digit, a hyphen (ids are `task-<hash>`, traces `tr-<hash>`) or an
+        // implausible length. Static route segments in this API have none of
+        // those, so a new one would have to be collapsed deliberately.
+        let looks_like_id = !is_version_prefix(segment)
+            && (segment
+                .chars()
+                .any(|character| character.is_ascii_digit() || character == '-')
+                || segment.len() > 24);
+        kept.push(if looks_like_id {
+            "{id}".to_string()
+        } else {
+            segment.to_string()
+        });
+    }
+    format!("/{}", kept.join("/"))
+}
+
+/// `v1`, `v2`, `v10`: an API version is a static segment, not an id, even
+/// though it contains a digit.
+fn is_version_prefix(segment: &str) -> bool {
+    match segment.strip_prefix('v') {
+        Some(rest) => !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit()),
+        None => false,
+    }
+}
+
+/// `2xx` / `4xx` / ... for the status label.
+pub fn status_class(status: u16) -> String {
+    format!("{}xx", status / 100)
+}
+
 #[derive(Debug, Default)]
 pub struct Metrics {
     pub requests: AtomicU64,
@@ -67,6 +253,8 @@ pub struct Metrics {
     real_completion_tokens: AtomicU64,
     real_cached_tokens: AtomicU64,
     budget_rejections: AtomicU64,
+    /// HTTP request latency, labelled by route and status class.
+    pub latency: LatencyHistograms,
     usage: Mutex<BTreeMap<String, ModelUsageRaw>>,
     tenant_requests: Mutex<BTreeMap<String, u64>>,
     started: Mutex<Option<Instant>>,
@@ -303,8 +491,11 @@ impl Metrics {
                 usage.cost_usd
             ));
         }
-        lines.push(String::new());
-        lines.join("\n")
+        let mut body = lines.join("\n");
+        body.push('\n');
+        self.latency
+            .render("limen_http_request_duration_ms", &mut body);
+        body
     }
 }
 
@@ -326,6 +517,112 @@ mod tests {
         let text = metrics.render();
         assert!(text.contains("limen_requests_total 1"));
         assert!(text.contains("decision=\"deny\""));
+    }
+
+    fn bucket_line(rendered: &str, route: &str, status: &str, le: &str) -> u64 {
+        let needle = format!("route=\"{route}\",status=\"{status}\",le=\"{le}\"}} ");
+        rendered
+            .lines()
+            .find(|line| line.contains(&needle))
+            .unwrap_or_else(|| panic!("no bucket {le} for {route}/{status} in:\n{rendered}"))
+            .rsplit(' ')
+            .next()
+            .unwrap()
+            .parse()
+            .unwrap()
+    }
+
+    #[test]
+    fn histogram_buckets_are_cumulative() {
+        let histograms = LatencyHistograms::default();
+        for millis in [0.4, 3.0, 7.0, 60.0, 20_000.0] {
+            histograms.observe("/v1/invoke", "2xx", millis);
+        }
+        let mut out = String::new();
+        histograms.render("d", &mut out);
+
+        // Cumulative: a sample at 3ms is counted by the 5ms bucket and everything
+        // above it, but not by the 2ms bucket.
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "1"), 1);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "2"), 1);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "5"), 2);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "10"), 3);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "100"), 4);
+        // The 20s sample is above the last bound, so only +Inf sees it.
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "10000"), 4);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "+Inf"), 5);
+        assert!(out.contains("d_sum{route=\"/v1/invoke\",status=\"2xx\"} 20070.400"));
+        assert!(out.contains("d_count{route=\"/v1/invoke\",status=\"2xx\"} 5"));
+    }
+
+    #[test]
+    fn histogram_separates_routes_and_status_classes() {
+        let histograms = LatencyHistograms::default();
+        histograms.observe("/v1/invoke", "2xx", 5.0);
+        histograms.observe("/v1/invoke", "4xx", 1.0);
+        histograms.observe("/v1/trace", "2xx", 1.0);
+        let mut out = String::new();
+        histograms.render("d", &mut out);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "+Inf"), 1);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "4xx", "+Inf"), 1);
+        assert_eq!(bucket_line(&out, "/v1/trace", "2xx", "+Inf"), 1);
+        // Three distinct series, so three _count lines.
+        assert_eq!(out.matches("d_count{").count(), 3);
+    }
+
+    #[test]
+    fn p99_is_computable_from_the_buckets() {
+        // The point of a histogram: a P99 without keeping every sample.
+        let histograms = LatencyHistograms::default();
+        for _ in 0..990 {
+            histograms.observe("/v1/invoke", "2xx", 4.0);
+        }
+        for _ in 0..10 {
+            histograms.observe("/v1/invoke", "2xx", 900.0);
+        }
+        let mut out = String::new();
+        histograms.render("d", &mut out);
+        let total = bucket_line(&out, "/v1/invoke", "2xx", "+Inf");
+        assert_eq!(total, 1000);
+
+        // P99 = the 990th sample. The 5ms bucket already holds 990, so the
+        // answer lands in that bucket, not in the tail.
+        let at_five = bucket_line(&out, "/v1/invoke", "2xx", "5");
+        assert_eq!(at_five, 990);
+        assert!(at_five as f64 / total as f64 >= 0.99);
+        // P99.5 would need the tail, which is the whole reason for the tail.
+        assert!(bucket_line(&out, "/v1/invoke", "2xx", "500") < total);
+        assert_eq!(bucket_line(&out, "/v1/invoke", "2xx", "1000"), total);
+    }
+
+    #[test]
+    fn route_labels_stay_bounded() {
+        assert_eq!(route_label("/"), "/");
+        assert_eq!(route_label("/v1/invoke"), "/v1/invoke");
+        assert_eq!(route_label("/v1/cache/pin"), "/v1/cache/pin");
+        assert_eq!(
+            route_label("/v1/bus/tasks/task-f185d48407501bf4/messages"),
+            "/v1/bus/tasks/{id}/messages"
+        );
+        assert_eq!(
+            route_label("/v1/bus/tasks/task-a/messages"),
+            route_label("/v1/bus/tasks/task-b/messages"),
+            "ids must not create new series"
+        );
+        // A deep path collapses its tail rather than multiplying series.
+        assert_eq!(route_label("/a/b/c/d/e"), "/a/b/c/d/e");
+        assert_eq!(route_label("/a/b/c/d/e/f/g"), "/a/b/c/d/e/f/{rest}");
+        assert_eq!(status_class(200), "2xx");
+        assert_eq!(status_class(429), "4xx");
+        assert_eq!(status_class(503), "5xx");
+    }
+
+    #[test]
+    fn empty_histogram_renders_nothing() {
+        let histograms = LatencyHistograms::default();
+        let mut out = String::new();
+        histograms.render("d", &mut out);
+        assert!(out.is_empty(), "no series must mean no TYPE line");
     }
 
     #[test]

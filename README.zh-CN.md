@@ -198,6 +198,23 @@ limen healthcheck --url http://127.0.0.1:8080/readyz --timeout-ms 2000
 
 `.github/workflows/ci.yml` 跑 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`，再重跑一遍上面的参考数字（防止 README 与行为漂移），以及一次不发布任何东西的 Docker 构建。
 
+## 延迟分位数
+
+以前 `/metrics` 只有 counter，P99 根本算不出来。`limen_http_request_duration_ms` 现在是 Prometheus 直方图，13 个固定桶（1、2、5、10、25、50、100、250、500、1000、2500、5000、10000 ms）加隐式的 `+Inf`，每个序列还带 `_sum` / `_count`：
+
+```
+limen_http_request_duration_ms_bucket{route="/v1/invoke",status="2xx",le="5"} 198
+limen_http_request_duration_ms_bucket{route="/v1/invoke",status="4xx",le="+Inf"} 20
+limen_http_request_duration_ms_sum{route="/v1/invoke",status="2xx"} 412.731
+limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
+```
+
+桶是累积的，按 `route` 和状态类别（`2xx`、`4xx`、`5xx`）打标签，慢失败因此单独可见，不会被平均值抹掉。分位数就是累积计数第一次达到 `q × count` 的那个 `le`。
+
+`route` 刻意做了有界化：直接用原始路径会给每个 task id 生成一个序列，采集端会被打死。静态段保留，像 ID 的段折叠成 `{id}`，超过六段的路径把尾部折叠。实测中五次 `/v1/bus/tasks/tail-test/messages` 调用只产生**一个** `/v1/bus/tasks/{id}/messages` 序列，1.2 秒的尾延迟落在 2500ms 桶。
+
+记录发生在最外层访问日志中间件里，所以鉴权和限流的拒绝也被计入——只统计成功请求的 P99 会把慢失败路径藏起来。
+
 ## 日志
 
 每一行都是一个事件，带稳定的 `event` 名和机器可读字段，采集端不需要正则就能索引 `event`、`status`、`duration_ms`。

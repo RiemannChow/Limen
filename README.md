@@ -198,6 +198,23 @@ It exits `0` on a 2xx, `1` otherwise, and reads `LIMEN_HEALTHCHECK_URL` when the
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, a re-run of the reference numbers above (so the README cannot drift from behaviour), and a Docker build that publishes nothing.
 
+## Latency percentiles
+
+`/metrics` previously had only counters, so a P99 was impossible. `limen_http_request_duration_ms` is now a Prometheus histogram with 13 fixed buckets (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000 ms) plus the implicit `+Inf`, and a `_sum` / `_count` per series:
+
+```
+limen_http_request_duration_ms_bucket{route="/v1/invoke",status="2xx",le="5"} 198
+limen_http_request_duration_ms_bucket{route="/v1/invoke",status="4xx",le="+Inf"} 20
+limen_http_request_duration_ms_sum{route="/v1/invoke",status="2xx"} 412.731
+limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
+```
+
+Buckets are cumulative and labelled by `route` and status class (`2xx`, `4xx`, `5xx`), so slow failures are visible separately instead of being averaged away. A percentile is the smallest `le` whose cumulative count reaches `q × count`.
+
+`route` is bounded on purpose: a raw path would create one series per task id and kill a collector. Static segments are kept, id-looking segments become `{id}`, and paths past six segments collapse their tail. Observed in a live run: five calls to `/v1/bus/tasks/tail-test/messages` produced **one** series labelled `/v1/bus/tasks/{id}/messages`, with the 1.2s tail landing in the 2500ms bucket.
+
+Recording happens in the outermost access-log middleware, so it covers authentication and rate-limit rejections too — a P99 made only of successful requests hides the slow failure path.
+
 ## Logging
 
 Every line is one event with a stable name and machine-readable fields, so a collector can index `event`, `status` and `duration_ms` without a regex.
