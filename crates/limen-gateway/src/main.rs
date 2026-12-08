@@ -9,6 +9,7 @@ mod feedback;
 mod metrics;
 mod pipeline;
 mod server;
+mod sse;
 mod stream;
 mod upstream;
 

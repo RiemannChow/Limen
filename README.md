@@ -93,7 +93,7 @@ The second call is denied even though its own payload is harmless: from that sta
 
 `POST /v1/chat/completions` accepts the common OpenAI-style fields (`model`, `messages`, `max_tokens`, `stream`) and returns `id`, `object`, `choices` and `usage`, with an extra `limen` block carrying the trace id and decision. The request still runs through the full Limen pipeline before any upstream call.
 
-Boundaries: `stream: true` is accepted for compatibility but this endpoint returns a single JSON response; use `/v1/stream/events` for incremental tool-call auditing. Prompt token counts are a `len/4` approximation unless an upstream adapter reports real usage. MCP tool discovery and A2A task/bus endpoints follow their own shapes and are not wrapped by this compatibility endpoint.
+Boundaries: `stream: true` is accepted for compatibility but this endpoint returns a single JSON response. For incremental tool-call auditing use `/v1/stream/events` (caller-supplied events), or `POST /v1/upstream/stream` to proxy a real OpenAI-compatible SSE stream. The SSE endpoint audits each completed tool call before forwarding its frame: denied or paused frames are withheld, and a `limen.verdict` event is emitted for every audited decision. Prompt token counts are a `len/4` approximation unless an upstream adapter reports real usage. MCP tool discovery and A2A task/bus endpoints follow their own shapes and are not wrapped by this compatibility endpoint.
 
 ## How the audit works
 

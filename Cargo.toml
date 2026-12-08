@@ -26,6 +26,7 @@ axum = "0.8"
 clap = { version = "4", features = ["derive"] }
 ureq = { version = "2", features = ["json"] }
 ring = "0.17"
+futures-core = "0.3"
 
 limen-core = { path = "crates/limen-core" }
 limen-audit = { path = "crates/limen-audit" }

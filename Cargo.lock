@@ -537,6 +537,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "clap",
+ "futures-core",
  "limen-audit",
  "limen-bus",
  "limen-cache",

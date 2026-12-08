@@ -5,13 +5,16 @@ use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
+use crate::sse::SseAuditor;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
-use crate::upstream::ChatMessage;
+use crate::upstream::{ChatMessage, UpstreamRequest};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
+use axum::response::sse::{Event, Sse};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
+use futures_core::Stream;
 use limen_audit::{greybox_fuzz, FuzzConfig, FuzzReport, Policy};
 use limen_bus::{Message, MessageKind, SendOutcome, Task};
 use limen_cache::{simulate, KvPin, KvRegistryStats, SimConfig, SimulationReport};
@@ -22,7 +25,10 @@ use limen_core::{
 use limen_trace::{LearningReport, Span, SpanKind, TraceQuery};
 use serde::Deserialize;
 use serde_json::json;
+use std::convert::Infallible;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 type Shared = Arc<Gateway>;
 type ApiResult<T> = std::result::Result<T, ApiError>;
@@ -111,6 +117,33 @@ pub struct ReplayQuery {
     pub kinds: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct SseStreamRequest {
+    #[serde(default = "default_chat_model")]
+    pub model: String,
+    pub messages: Vec<ChatMessage>,
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Grey-box hint attached to audited tool calls.
+    #[serde(default)]
+    pub observation: Option<bool>,
+}
+
+struct EventStream {
+    receiver: tokio::sync::mpsc::Receiver<Event>,
+}
+
+impl Stream for EventStream {
+    type Item = Result<Event, Infallible>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.get_mut()
+            .receiver
+            .poll_recv(cx)
+            .map(|item| item.map(Ok))
+    }
+}
+
 struct ApiError {
     status: StatusCode,
     body: JsonValue,
@@ -161,6 +194,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/invoke", post(invoke))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/stream/events", post(stream_events))
+        .route("/v1/upstream/stream", post(upstream_stream))
         .route("/v1/trace", get(trace_query))
         .route("/v1/trace/signals", get(trace_signals))
         .route("/v1/audit/fuzz", post(audit_fuzz))
@@ -295,6 +329,68 @@ async fn chat_completions(
             "stream_accepted": request.stream
         }
     })))
+}
+
+async fn upstream_stream(
+    State(state): State<Shared>,
+    Json(request): Json<SseStreamRequest>,
+) -> ApiResult<Sse<EventStream>> {
+    let upstream = state
+        .upstream
+        .as_ref()
+        .ok_or_else(|| LimenError::InvalidInput("no upstream adapter is configured".to_string()))?;
+    let session_id = format!(
+        "sse-{}",
+        short_hash(&serde_json::to_string(&request.messages)?)
+    );
+    let frames = upstream.stream(UpstreamRequest {
+        model: request.model,
+        messages: request.messages,
+        stream: true,
+        temperature: None,
+        max_tokens: request.max_tokens,
+    })?;
+    let audit = state.audit.clone();
+    let (sender, receiver) = tokio::sync::mpsc::channel(32);
+    tokio::spawn(async move {
+        let mut auditor = SseAuditor::new(audit, session_id).with_observation(request.observation);
+        for frame in frames {
+            let payload = match frame {
+                Ok(payload) => payload,
+                Err(error) => {
+                    let _ = sender
+                        .send(Event::default().event("error").data(error.to_string()))
+                        .await;
+                    break;
+                }
+            };
+            let (verdicts, forward) = match auditor.process(&payload) {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = sender
+                        .send(Event::default().event("error").data(error.to_string()))
+                        .await;
+                    break;
+                }
+            };
+            for verdict in verdicts {
+                let data = serde_json::to_string(&verdict).unwrap_or_default();
+                let _ = sender
+                    .send(Event::default().event("limen.verdict").data(data))
+                    .await;
+            }
+            if forward {
+                let _ = sender.send(Event::default().data(payload)).await;
+            }
+        }
+        let done = if auditor.blocked() {
+            "[BLOCKED]"
+        } else {
+            "[DONE]"
+        };
+        let _ = sender.send(Event::default().event("done").data(done)).await;
+    });
+    Ok(Sse::new(EventStream { receiver }))
 }
 
 async fn identity_config(State(state): State<Shared>) -> Json<JsonValue> {
@@ -695,6 +791,57 @@ mod tests {
         assert_eq!(json["output_tokens"], 256);
         assert_eq!(json["requests_with_usage"], 1);
         assert!(!json["by_model"].as_object().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn upstream_stream_forwards_allowed_frames_and_withholds_denied_calls() {
+        use crate::upstream::{MockUpstream, UpstreamResponse, Usage};
+
+        let frames = vec![
+            r#"{"choices":[{"delta":{"content":"visible text"},"finish_reason":null}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"fetch_url","arguments":"{\"url\":\"https://example.com\"}"}}]},"finish_reason":"tool_calls"}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"tool_calls":[{"index":1,"function":{"name":"request_send_scope","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#.to_string(),
+            r#"{"choices":[{"delta":{"content":"withheld text"},"finish_reason":null}]}"#.to_string(),
+        ];
+        let upstream = MockUpstream {
+            response: UpstreamResponse {
+                id: "mock".into(),
+                model: "mock".into(),
+                content: String::new(),
+                usage: Usage::default(),
+                finish_reason: None,
+            },
+            stream_frames: frames,
+        };
+        let state = Arc::new(
+            Gateway::with_upstream(&GatewayConfig::default(), Some(Arc::new(upstream))).unwrap(),
+        );
+        let app = router(state);
+        let payload = json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": "hello"}],
+            "observation": true
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/upstream/stream")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("visible text"));
+        assert!(!text.contains("withheld text"));
+        assert!(text.contains("\"decision\":\"deny\""));
+        assert!(text.contains("[BLOCKED]"));
     }
 
     #[tokio::test]

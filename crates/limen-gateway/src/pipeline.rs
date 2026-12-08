@@ -748,6 +748,7 @@ mod tests {
                 },
                 finish_reason: Some("stop".into()),
             },
+            stream_frames: Vec::new(),
         });
         let gateway = Gateway::with_upstream(&GatewayConfig::default(), Some(upstream)).unwrap();
         let response = gateway.invoke(request(vec![], "weather")).unwrap();

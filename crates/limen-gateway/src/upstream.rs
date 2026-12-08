@@ -122,6 +122,17 @@ impl UpstreamConfig {
 pub trait Upstream: Send + Sync {
     fn name(&self) -> &'static str;
     fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse>;
+
+    /// Yield raw SSE `data:` payloads. Adapters that cannot stream return an
+    /// error so the gateway can fail closed instead of silently degrading.
+    fn stream(
+        &self,
+        _request: UpstreamRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<String>> + Send>> {
+        Err(LimenError::Storage(
+            "streaming is not supported by this upstream".into(),
+        ))
+    }
 }
 
 /// Failure counter that temporarily opens after repeated failures.
@@ -222,6 +233,58 @@ impl Upstream for HttpUpstream {
             self.config.max_retries + 1
         )))
     }
+
+    fn stream(
+        &self,
+        request: UpstreamRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<String>> + Send>> {
+        use std::io::BufRead;
+
+        self.breaker.before_call()?;
+        let mut call = ureq::post(&self.config.endpoint)
+            .timeout(Duration::from_millis(self.config.timeout_ms));
+        if let Some(key) = &self.config.api_key {
+            call = call.set("Authorization", &format!("Bearer {key}"));
+        }
+        let response = match call.send_json(serde_json::to_value(request)?) {
+            Ok(response) => response,
+            Err(ureq::Error::Status(code, _)) => {
+                self.breaker.record_failure(
+                    self.config.breaker_threshold,
+                    self.config.breaker_cooldown_ms,
+                );
+                return Err(LimenError::Storage(format!(
+                    "upstream stream returned HTTP {code}"
+                )));
+            }
+            Err(error) => {
+                self.breaker.record_failure(
+                    self.config.breaker_threshold,
+                    self.config.breaker_cooldown_ms,
+                );
+                return Err(LimenError::Storage(error.to_string()));
+            }
+        };
+        self.breaker.record_success();
+
+        let mut lines = std::io::BufReader::new(response.into_reader()).lines();
+        Ok(Box::new(std::iter::from_fn(move || loop {
+            match lines.next() {
+                Some(Ok(line)) => {
+                    let Some(data) = line.strip_prefix("data:") else {
+                        continue;
+                    };
+                    let payload = data.trim();
+                    if payload.is_empty() || payload == "[DONE]" {
+                        continue;
+                    }
+                    return Some(Ok(payload.to_string()));
+                }
+                Some(Err(error)) => return Some(Err(LimenError::Io(error))),
+                None => return None,
+            }
+        })))
+    }
 }
 
 /// Parse the subset of an OpenAI-compatible response Limen needs.
@@ -277,6 +340,7 @@ pub fn parse_openai_response(body: &Json) -> Result<UpstreamResponse> {
 #[cfg(test)]
 pub struct MockUpstream {
     pub response: UpstreamResponse,
+    pub stream_frames: Vec<String>,
 }
 
 #[cfg(test)]
@@ -287,6 +351,14 @@ impl Upstream for MockUpstream {
 
     fn chat(&self, _request: UpstreamRequest) -> Result<UpstreamResponse> {
         Ok(self.response.clone())
+    }
+
+    fn stream(
+        &self,
+        _request: UpstreamRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<String>> + Send>> {
+        let frames = self.stream_frames.clone();
+        Ok(Box::new(frames.into_iter().map(Ok)))
     }
 }
 
@@ -340,6 +412,7 @@ mod tests {
                 },
                 finish_reason: Some("stop".into()),
             },
+            stream_frames: Vec::new(),
         };
         let response = upstream
             .chat(UpstreamRequest {
