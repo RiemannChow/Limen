@@ -3,6 +3,7 @@
 use crate::admission::AdmissionStats;
 use crate::eval::{replay, ReplayReport, ReplayRequest};
 use crate::feedback::FeedbackOutcome;
+use crate::fleet::{fleet_snapshot, AgentFleet};
 use crate::golden::{demo_dataset, GoldenBaseline, GoldenDataset, GoldenReport, GoldenSnapshot};
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
@@ -213,6 +214,7 @@ pub fn router(state: Shared) -> Router {
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/tenants", get(tenant_stats))
+        .route("/v1/agents", get(agent_fleet))
         .route("/v1/identity/config", get(identity_config))
         .route("/v1/identity/verify", post(identity_verify))
         .route("/v1/identity/agent-cards", post(identity_sign))
@@ -277,6 +279,10 @@ async fn budgets(State(state): State<Shared>) -> Json<JsonValue> {
 
 async fn admission_stats(State(state): State<Shared>) -> Json<AdmissionStats> {
     Json(state.admission.stats())
+}
+
+async fn agent_fleet(State(state): State<Shared>) -> Json<AgentFleet> {
+    Json(fleet_snapshot(&state))
 }
 
 async fn tenant_stats(State(state): State<Shared>) -> Json<JsonValue> {
@@ -754,6 +760,27 @@ mod tests {
         let html = String::from_utf8(body.to_vec()).unwrap();
         assert!(html.contains("Limen · Agent 流量执行边界"));
         assert!(html.contains("/v1/invoke"));
+    }
+
+    #[tokio::test]
+    async fn agent_fleet_endpoint_reports_agents() {
+        let app = test_router();
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/agents")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert!(json.get("agents").is_some());
+        assert!(json.get("total_requests").is_some());
     }
 
     #[tokio::test]

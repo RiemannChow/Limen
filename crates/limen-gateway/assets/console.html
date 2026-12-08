@@ -282,6 +282,22 @@
   .split { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
   .foot { color: var(--faint); font-size: 11.5px; text-align: center; padding: 20px 0 40px; font-family: var(--mono); }
 
+  /* agent fleet */
+  .fleet-row { cursor: pointer; }
+  .fleet-row:hover { background: rgba(52,229,255,.07) !important; }
+  .fleet-id { font: 700 12.5px var(--mono); color: var(--cyan); }
+  .bar-mini { display: inline-flex; height: 6px; width: 84px; border-radius: 4px; overflow: hidden; background: var(--line-soft); vertical-align: middle; }
+  .bar-mini i { display: block; height: 100%; }
+  .bar-mini .a { background: var(--green); }
+  .bar-mini .d { background: var(--red); }
+  .bar-mini .e { background: var(--amber); }
+  .rate { font: 700 12px var(--mono); }
+  .rate.high { color: var(--red); }
+  .rate.mid { color: var(--amber); }
+  .rate.low { color: var(--green); }
+  .ago { color: var(--muted); font: 11.5px var(--mono); }
+  .detail-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
+
   /* flowing packet on active stage arrows */
   .stage.active .stage-arrow { background: var(--cyan); box-shadow: 0 0 10px rgba(52,229,255,.5); }
   .stage.active .stage-arrow::after { border-left-color: var(--cyan); }
@@ -416,6 +432,7 @@
 
   <nav>
     <button class="tab active" data-panel="overview">总览</button>
+    <button class="tab" data-panel="fleet">Agent 舰队</button>
     <button class="tab" data-panel="invoke">Invoke 流水线</button>
     <button class="tab" data-panel="audit">语义防火墙</button>
     <button class="tab" data-panel="mcp">MCP 工具面</button>
@@ -440,6 +457,21 @@
     <div class="card">
       <h2>计数器</h2>
       <pre id="overview-metrics">加载中…</pre>
+    </div>
+  </section>
+
+  <!-- Agent fleet -->
+  <section class="panel" id="p-fleet">
+    <div class="card">
+      <h2>Agent 舰队总览</h2>
+      <p class="hint">一页看清每个 Agent 的请求量、决策分布、拒绝率、token、成本与最近活跃。点任意一行下钻到它的链路瀑布图。</p>
+      <div id="fleet-summary" class="metrics"></div>
+      <div id="fleet-result" class="result">加载中…</div>
+    </div>
+    <div class="card">
+      <h2>Agent 详情</h2>
+      <p class="hint" id="fleet-detail-hint">点击上方表格中的某个 Agent 查看它的真实 span。</p>
+      <div id="fleet-detail" class="result"></div>
     </div>
   </section>
 
@@ -760,10 +792,91 @@ $$('.tab').forEach(btn => btn.addEventListener('click', () => {
   $$('.panel').forEach(p => p.classList.remove('active'));
   btn.classList.add('active');
   $('#p-' + btn.dataset.panel).classList.add('active');
+  if (btn.dataset.panel === 'fleet') loadFleet();
 }));
 function goTab(name) {
   const btn = document.querySelector('.tab[data-panel="' + name + '"]');
   if (btn) btn.click();
+}
+
+/* ---------- agent fleet ---------- */
+function rateClass(r) { return r >= 0.5 ? 'high' : r > 0 ? 'mid' : 'low'; }
+function timeAgo(ms) {
+  if (!ms) return '—';
+  const s = Math.max(0, Date.now() - ms) / 1000;
+  if (s < 60) return Math.floor(s) + 's ago';
+  if (s < 3600) return Math.floor(s / 60) + 'm ago';
+  return Math.floor(s / 3600) + 'h ago';
+}
+async function loadFleet() {
+  try {
+    const d = await api('/v1/agents');
+    $('#fleet-summary').innerHTML =
+      metric('Agent 数', d.agents.length, 'c-blue') +
+      metric('总请求', d.total_requests, 'c-purple') +
+      metric('总估算成本', '$' + d.total_cost_usd.toFixed(6), 'c-amber');
+    if (!d.agents.length) {
+      $('#fleet-result').innerHTML = '<div class="note">还没有 Agent 请求。先发一个 Invoke 看看。</div>';
+      return;
+    }
+    const rows = d.agents.map(a => {
+      const total = Math.max(1, a.requests);
+      const aw = a.allow / total * 100, dw = a.deny / total * 100, ew = a.escalate / total * 100;
+      return '<tr class="fleet-row" data-agent="' + esc(a.agent_id) + '">' +
+        '<td><span class="fleet-id">' + esc(a.agent_id) + '</span></td>' +
+        '<td><span class="num">' + a.requests + '</span></td>' +
+        '<td><span class="bar-mini"><i class="a" style="width:' + aw + '%"></i><i class="d" style="width:' + dw + '%"></i><i class="e" style="width:' + ew + '%"></i></span> ' +
+          '<span class="num" style="font-size:11px">' + a.allow + '/' + a.deny + '/' + a.escalate + '</span></td>' +
+        '<td><span class="rate ' + rateClass(a.denial_rate) + '">' + (a.denial_rate * 100).toFixed(0) + '%</span></td>' +
+        '<td><span class="num blue">' + a.tokens_in + '</span> / <span class="num purple">' + a.tokens_out + '</span></td>' +
+        '<td><span class="num amber">$' + a.cost_usd.toFixed(6) + '</span></td>' +
+        '<td class="ago">' + timeAgo(a.last_active_ms) + '</td>' +
+        '<td class="ago">' + esc(a.top_tool || '—') + '</td></tr>';
+    }).join('');
+    $('#fleet-result').innerHTML =
+      '<table><thead><tr><th>Agent</th><th>请求</th><th>允许/拒绝/升级</th><th>拒绝率</th><th>token in/out</th><th>成本</th><th>最近活跃</th><th>常用工具</th></tr></thead><tbody>' +
+      rows + '</tbody></table>' +
+      '<div class="note">拒绝率 = (deny + 准入拒绝) / 请求。成本为估算值，按 agent 名下的 span 累加；重启网关后归零。</div>';
+    $$('#fleet-result .fleet-row').forEach(tr => tr.addEventListener('click', () => drillAgent(tr.dataset.agent)));
+  } catch (err) { showError('#fleet-result', err); }
+}
+async function drillAgent(agent) {
+  $('#fleet-detail-hint').innerHTML = 'Agent <b>' + esc(agent) + '</b> 的真实链路（各阶段 span 与耗时）';
+  const out = $('#fleet-detail');
+  out.innerHTML = '<span class="badge mute">加载中…</span>';
+  try {
+    const d = await api('/v1/trace?agent_id=' + encodeURIComponent(agent) + '&limit=100');
+    const spans = d.spans || [];
+    if (!spans.length) { out.innerHTML = '<div class="note">该 Agent 暂无 span。</div>'; return; }
+    const byTrace = {};
+    spans.forEach(s => { (byTrace[s.trace_id] = byTrace[s.trace_id] || []).push(s); });
+    let html = '<div class="detail-head"><span class="badge ok lg">' + Object.keys(byTrace).length + ' 次调用</span>' +
+      '<span class="badge mute">' + spans.length + ' spans</span></div>';
+    Object.entries(byTrace).slice(0, 12).forEach(([tid, ss]) => {
+      const t0 = Math.min.apply(null, ss.map(s => s.start_ms));
+      const span = Math.max(1, Math.max.apply(null, ss.map(s => s.start_ms - t0 + s.duration_ms)));
+      const denied = ss.some(s => s.status === 'denied');
+      const cost = ss.reduce((a, s) => a + (s.cost_usd || 0), 0);
+      html += '<div class="card" style="margin-bottom:12px;background:rgba(6,10,20,.5)">' +
+        '<div class="detail-head"><span class="fleet-id" style="font-size:11px">' + esc(tid) + '</span>' +
+        '<span class="badge ' + (denied ? 'bad' : 'ok') + '">' + (denied ? 'DENY' : 'ALLOW') + '</span>' +
+        '<span class="badge mute">' + span + ' ms</span><span class="badge mute">$' + cost.toFixed(6) + '</span></div>';
+      ss.forEach(s => {
+        const w = Math.max(1.2, s.duration_ms / span * 100);
+        const off = (s.start_ms - t0) / span * 100;
+        const c = s.status === 'denied' ? 'var(--red)' : ({
+          audit: 'var(--violet)', mcp: 'var(--blue)', route: 'var(--cyan)',
+          bus: 'var(--green)', gateway: 'var(--amber)', model: '#ff8ad4'
+        }[s.kind] || 'var(--muted)');
+        html += '<div class="wf-row"><span class="wf-name"><i class="k" style="background:' + c + '"></i>' + esc(s.kind) + ' · ' + esc(s.name) + '</span>' +
+          '<span class="wf-lane"><span class="wf-bar" style="left:' + off + '%;width:' + w + '%;background:' + c + ';color:' + c + '"></span></span>' +
+          '<span class="wf-dur">' + s.duration_ms + ' ms</span></div>';
+      });
+      html += '</div>';
+    });
+    out.innerHTML = html;
+    logEvent('下钻 Agent · ' + agent + '（' + Object.keys(byTrace).length + ' 次调用）', 'info');
+  } catch (err) { showError('#fleet-detail', err); }
 }
 
 /* ---------- one-click demo ---------- */

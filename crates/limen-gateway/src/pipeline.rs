@@ -256,6 +256,7 @@ impl Gateway {
             self.traces.record(
                 self.span(&trace_id, &request, "admission", SpanKind::Gateway, started)
                     .status(SpanStatus::Denied)
+                    .with_attribute("decision", "deny")
                     .with_message(admission.reason.as_str())
                     .finish(started),
             );
@@ -354,6 +355,7 @@ impl Gateway {
             self.traces.record(
                 self.span(&trace_id, &request, "gateway", SpanKind::Gateway, started)
                     .status(SpanStatus::Denied)
+                    .with_attribute("decision", decision.as_str())
                     .with_message(reason.as_str())
                     .finish(started),
             );
@@ -604,6 +606,7 @@ impl Gateway {
 
         self.traces.record(
             self.span(&trace_id, &request, "gateway", SpanKind::Gateway, started)
+                .with_attribute("decision", decision.as_str())
                 .with_message(reason.as_str())
                 .finish(started),
         );

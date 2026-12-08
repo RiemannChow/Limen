@@ -6,6 +6,7 @@ mod config;
 mod console;
 mod eval;
 mod feedback;
+mod fleet;
 mod golden;
 mod metrics;
 mod pipeline;
