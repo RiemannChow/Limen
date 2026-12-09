@@ -97,6 +97,16 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
 | — | `limen healthcheck` | CLI probe over `/readyz`; exit `0`/`1`, no `curl` needed |
 
+## Client SDKs
+
+An SDK is optional — every capability is reachable over HTTP. For agents that share the same auth, degradation, and trace-propagation rules, start with [`sdks/`](sdks/README.md):
+
+| Language | Package | Notes |
+| --- | --- | --- |
+| Java 17+ | [`limen-sdk-java`](sdks/java/README.md) | Sync/async decisions, Bearer auth, fail-open/closed, audit helpers |
+
+The SDK contract deliberately denies unknown or malformed decisions even under `fail-open`, and never retries `POST /v1/invoke` because it mutates session state.
+
 ## Security boundary
 
 `limen serve` is a local demo out of the box and a locked door once configured. Three guards run before any handler, on every route except the public set (`/`, `/console`, `/healthz`, `/readyz`, `/metrics`):

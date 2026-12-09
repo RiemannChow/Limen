@@ -1,4 +1,5 @@
 /target/
+sdks/java/target/
 **/*.rs.bk
 *.jsonl
 .DS_Store

@@ -97,6 +97,16 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
 | — | `limen healthcheck` | 基于 `/readyz` 的 CLI 探针，退出码 `0`/`1`，不需要 `curl` |
 
+## 客户端 SDK
+
+SDK 不是必需——所有能力都能通过 HTTP 使用。多个 Agent 需要一致的鉴权、降级与链路透传时，从 [`sdks/`](sdks/README.zh-CN.md) 开始：
+
+| 语言 | 包 | 说明 |
+| --- | --- | --- |
+| Java 17+ | [`limen-sdk-java`](sdks/java/README.zh-CN.md) | 同步/异步决策、Bearer 鉴权、fail-open/closed、审计辅助 |
+
+SDK 契约刻意让未知或损坏的 decision 一律拒绝（即使 `fail-open`），并且绝不自动重试 `POST /v1/invoke`，因为它会改变会话状态。
+
 ## 安全边界
 
 `limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/readyz`、`/metrics`）之外的全部路由：
