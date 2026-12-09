@@ -97,6 +97,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             runtime::install_crypto_provider();
             let gateway = Arc::new(Gateway::new(&config)?);
             let readiness = gateway.readiness.clone();
+            #[cfg(unix)]
+            spawn_reload_on_sighup(gateway.clone());
             let app = server::router(gateway);
             let scheme = if config.tls.is_some() {
                 "https"
@@ -231,4 +233,42 @@ fn describe_security(config: &GatewayConfig) -> String {
 
 fn load_config(path: Option<String>) -> Result<GatewayConfig, Box<dyn Error>> {
     Ok(GatewayConfig::load(path.as_deref())?)
+}
+
+/// `SIGHUP` re-reads credentials, the convention operators already expect from
+/// `nginx` and `haproxy`. A failed reload logs and keeps the previous set: a bad
+/// edit must never be able to lock the whole fleet out.
+#[cfg(unix)]
+fn spawn_reload_on_sighup(gateway: Arc<Gateway>) {
+    tokio::spawn(async move {
+        let mut hangup = match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup())
+        {
+            Ok(signal) => signal,
+            Err(error) => {
+                logging::warn(
+                    "security.reload_unavailable",
+                    json!({"error": error.to_string()}),
+                );
+                return;
+            }
+        };
+        while hangup.recv().await.is_some() {
+            match gateway.reload_credentials() {
+                Ok(report) => logging::info(
+                    "security.reload",
+                    json!({
+                        "trigger": "sighup",
+                        "tokens": report.tokens,
+                        "principals": report.principals,
+                        "added": report.added,
+                        "removed": report.removed,
+                    }),
+                ),
+                Err(error) => logging::error(
+                    "security.reload_failed",
+                    json!({"trigger": "sighup", "error": error.to_string()}),
+                ),
+            }
+        }
+    });
 }

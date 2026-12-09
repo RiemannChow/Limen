@@ -329,6 +329,7 @@ fn protected_routes() -> Router<Shared> {
     Router::new()
         .route("/v1/usage", get(usage))
         .route("/v1/config/effective", get(effective_config))
+        .route("/v1/admin/reload", post(admin_reload))
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/tenants", get(tenant_stats))
@@ -521,6 +522,62 @@ async fn effective_config(
         }
     }
     Ok(Json(state.config().redacted()))
+}
+
+/// Rotate credentials on a live gateway.
+///
+/// The only config change that does not need a rollout. It re-reads the config
+/// file (plus `LIMEN_*` overrides), refuses if the policy or tool graph moved —
+/// those must pass the startup golden gate — and swaps the credential set in
+/// one atomic step. The response and the audit record carry fingerprints, never
+/// tokens.
+async fn admin_reload(
+    State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<JsonValue>> {
+    if state.security.require_auth {
+        let principal = principal.ok_or_else(|| {
+            ApiError::from(LimenError::Denied("authentication is required".into()))
+        })?;
+        if !principal.is_operator() {
+            return Err(LimenError::Denied(
+                "only operator credentials may reload credentials".into(),
+            )
+            .into());
+        }
+    }
+    let report = state.reload_credentials().map_err(ApiError::from)?;
+    let target = state
+        .config_path
+        .clone()
+        .unwrap_or_else(|| "in-memory".to_string());
+    let mut detail = request_context(&headers);
+    if let Value::Object(map) = &mut detail {
+        map.insert("tokens".into(), json!(report.tokens));
+        map.insert("principals".into(), json!(report.principals));
+        map.insert("added".into(), json!(report.added));
+        map.insert("removed".into(), json!(report.removed));
+    }
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "security.reload",
+        &target,
+        None,
+        detail,
+    );
+    Ok(Json(json!({
+        "reloaded": true,
+        "target": target,
+        "credentials": {
+            "tokens": report.tokens,
+            "principals": report.principals,
+            "added": report.added,
+            "removed": report.removed,
+        },
+        "policy_digest": state.policy_digest,
+        "graph_digest": state.graph_digest,
+    })))
 }
 
 async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
@@ -1994,6 +2051,77 @@ mod tests {
         assert_eq!(json["status"], "degraded");
         assert_eq!(json["checks"]["audit"], "failed");
         assert_eq!(json["checks"]["state"], "ok");
+    }
+
+    #[tokio::test]
+    async fn admin_reload_is_operator_only_and_writes_an_audit_change() {
+        let root = std::env::temp_dir().join(format!("limen-admin-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+
+        let mut config = GatewayConfig::default();
+        config.security.require_auth = true;
+        config.security.principals = vec![
+            crate::config::PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "agent-token".into(),
+                previous_tokens: vec![],
+                scopes: vec!["*".into()],
+                role: "agent".into(),
+            },
+            crate::config::PrincipalCredential {
+                principal: "human:ops".into(),
+                token: "operator-token".into(),
+                previous_tokens: vec![],
+                scopes: vec!["*".into()],
+                role: "operator".into(),
+            },
+        ];
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+        let config = GatewayConfig::load(Some(path.to_str().unwrap())).unwrap();
+        let gateway = Arc::new(Gateway::new(&config).unwrap());
+        let app = router(gateway.clone());
+
+        let reload = |token: &'static str| {
+            axum::http::Request::builder()
+                .method("POST")
+                .uri("/v1/admin/reload")
+                .header("authorization", format!("Bearer {token}"))
+                .body(axum::body::Body::empty())
+                .unwrap()
+        };
+
+        // An agent can authenticate and still must not rotate credentials.
+        let forbidden = app.clone().oneshot(reload("agent-token")).await.unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let response = app.oneshot(reload("operator-token")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["reloaded"], true);
+        assert_eq!(json["credentials"]["principals"], 2);
+        assert_eq!(json["policy_digest"], gateway.policy_digest);
+
+        // A rotation that leaves no trace is not auditable.
+        let changes = gateway.audit_trail.recent_where("change", 10);
+        assert!(
+            changes
+                .iter()
+                .any(|entry| entry["action"] == "security.reload"),
+            "expected a security.reload change entry, got {changes:?}"
+        );
+        assert!(
+            !serde_json::to_string(&changes)
+                .unwrap()
+                .contains("operator-token"),
+            "audit must never contain token material"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]

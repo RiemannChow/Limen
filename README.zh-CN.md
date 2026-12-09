@@ -96,6 +96,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
 | `GET` | `/v1/version` | 构建标识：crate 版本、commit、构建时间、策略与工具图摘要（公开） |
 | `GET` | `/v1/config/effective` | 文件加环境变量覆盖后的实际配置，所有密钥脱敏（仅 operator） |
+| `POST` | `/v1/admin/reload` | 不重启从配置文件轮换凭据；策略变更会被拒绝（仅 operator） |
 | `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
 | — | `limen healthcheck` | 基于 `/readyz` 的 CLI 探针，退出码 `0`/`1`，不需要 `curl` |
 
@@ -165,6 +166,32 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 ```
 
 开启鉴权后控制台仍然可用：页头有一个凭据按钮，把 token 存进 `sessionStorage`，并在每次控制台请求上作为 `Authorization: Bearer` 发送。没有 token 时按钮显示 `未鉴权`，被拒绝的调用会指向它，而不是静默失败。
+
+### 不发布就能轮换凭据
+
+token 只存在于一个地方——配置文件。所以轮换就是：改文件，然后 `kill -HUP <pid>` 或 `POST /v1/admin/reload`。整组凭据一次性原子替换，请求要么看到旧集合、要么看到新集合，不会出现只生效一半的中间状态。
+
+```bash
+# 第一步：新 token 生效，旧 token 暂时保留为可用
+jq '.security.principals[0].token = "new" | .security.principals[0].previous_tokens = ["old"]' \
+  /etc/limen/config.json > /tmp/c && mv /tmp/c /etc/limen/config.json
+kill -HUP "$(pidof limen)"
+
+# 第二步：所有客户端都切过来之后，移除退休的 token
+jq '.security.principals[0].previous_tokens = []' /etc/limen/config.json > /tmp/c \
+  && mv /tmp/c /etc/limen/config.json
+kill -HUP "$(pidof limen)"
+```
+
+`POST /v1/admin/reload` 只允许 operator 调用，返回的是指纹而不是 token：
+
+```json
+{"reloaded":true,"credentials":{"tokens":0,"principals":2,
+  "added":["9f2c1e0a7b3d4c58"],"removed":["41ab07d2c9e15f60"]},
+ "policy_digest":"...","graph_digest":"..."}
+```
+
+重载刻意做得很窄：只换凭据，限额、公开路径、限流器、策略和工具图都不动，所以一次轮换不可能顺手把权限放大。策略或工具图的改动会被拒绝并提示 `restart required`——它们必须先过启动时的 golden gate 才能裁决流量，这也是"策略变更不做热加载"的根本原因。每次重载都会向审计轨迹写一条 `security.reload` 变更记录。
 
 ## 传输与生命周期
 

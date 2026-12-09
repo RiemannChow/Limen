@@ -15,8 +15,8 @@ use limen_audit::{AuditEngine, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
 use limen_cache::{CacheStore, KvCompatibility, KvRegistry, ModelSpec, Router, RoutingRequest};
 use limen_core::{
-    now_ms, short_hash, AgentRequest, GatewayResponse, IdentityAuthority, Json, LimenModule,
-    Result, RouteDecision, ToolCall,
+    now_ms, short_hash, AgentRequest, GatewayResponse, IdentityAuthority, Json, LimenError,
+    LimenModule, Result, RouteDecision, ToolCall,
 };
 use limen_mcp::{EchoExecutor, ToolDescriptor, ToolRegistry};
 use limen_trace::{Span, SpanKind, SpanStatus, TraceService};
@@ -80,6 +80,37 @@ impl Gateway {
             Ok(guard) => guard.clone(),
             Err(poisoned) => poisoned.into_inner().clone(),
         }
+    }
+
+    /// Re-read the config file and swap the accepted credentials.
+    ///
+    /// Deliberately narrow. Credential rotation is the one change an operator
+    /// needs to make on a live fleet without a rollout, and it is the one change
+    /// that cannot alter how traffic is judged. A policy or tool-graph change
+    /// returns an error here: those must go through a restart so the startup
+    /// golden gate re-runs before the new rules decide anything.
+    pub fn reload_credentials(&self) -> Result<crate::security::CredentialReload> {
+        let Some(path) = self.config_path.clone() else {
+            return Err(LimenError::InvalidInput(
+                "credential reload needs a config file; start the gateway with --config".into(),
+            ));
+        };
+        let config = GatewayConfig::load(Some(&path))?;
+        let policy_digest = config.policy().digest();
+        let graph_digest = config.tool_graph().digest();
+        if policy_digest != self.policy_digest || graph_digest != self.graph_digest {
+            return Err(LimenError::InvalidInput(
+                "policy or tool graph changed; restart so the golden gate re-runs before traffic \
+                 is judged"
+                    .into(),
+            ));
+        }
+        let report = self.security.reload(&config.security);
+        match self.config.write() {
+            Ok(mut guard) => *guard = Arc::new(config),
+            Err(poisoned) => *poisoned.into_inner() = Arc::new(config),
+        }
+        Ok(report)
     }
 
     pub fn new(config: &GatewayConfig) -> Result<Self> {
@@ -1099,6 +1130,7 @@ mod tests {
     use super::*;
     use crate::budget::AgentBudget;
     use crate::upstream::{MockUpstream, UpstreamResponse, Usage};
+    use limen_audit::{Policy, ToolGraph};
     use serde_json::json;
 
     fn request(calls: Vec<ToolCall>, intent: &str) -> AgentRequest {
@@ -1115,6 +1147,73 @@ mod tests {
             tenant: None,
             identity: None,
         }
+    }
+
+    #[test]
+    fn credential_reload_reads_the_file_and_refuses_policy_changes() {
+        let root = std::env::temp_dir().join(format!("limen-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("config.json");
+
+        let mut config = GatewayConfig {
+            tool_graph: Some(ToolGraph::demo()),
+            policy: Some(Policy::default()),
+            ..GatewayConfig::default()
+        };
+        config.security.require_auth = true;
+        config.security.principals = vec![crate::config::PrincipalCredential {
+            principal: "agent:planner".into(),
+            token: "token-v1".into(),
+            previous_tokens: vec![],
+            scopes: vec!["tool:weather".into()],
+            role: "agent".into(),
+        }];
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+
+        // `load` records the source path, which is what reload re-reads.
+        let loaded = GatewayConfig::load(Some(path.to_str().unwrap())).unwrap();
+        let gateway = Gateway::new(&loaded).unwrap();
+        assert!(gateway.security.resolve("token-v1").is_some());
+
+        config.security.principals[0].token = "token-v2".into();
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+        let report = gateway.reload_credentials().unwrap();
+        assert_eq!(report.principals, 1);
+        assert!(gateway.security.resolve("token-v2").is_some());
+        assert!(gateway.security.resolve("token-v1").is_none());
+        // The reported config must reflect what is actually enforced now.
+        assert_eq!(
+            gateway.config().security.principals[0].token,
+            "token-v2".to_string()
+        );
+
+        // A policy edit must not be hot-applied: it has to pass the golden gate
+        // at startup before it decides anything.
+        let mut policy = config.policy.clone().unwrap();
+        policy.version = "prod-v2".into();
+        config.policy = Some(policy);
+        std::fs::write(&path, serde_json::to_string(&config).unwrap()).unwrap();
+        let error = gateway
+            .reload_credentials()
+            .expect_err("a policy change must be refused");
+        assert!(
+            error.to_string().contains("restart"),
+            "unexpected error: {error}"
+        );
+        // The refused reload left the live credentials untouched.
+        assert!(gateway.security.resolve("token-v2").is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn credential_reload_without_a_config_file_fails_closed() {
+        let gateway = Gateway::new(&GatewayConfig::default()).unwrap();
+        let error = gateway
+            .reload_credentials()
+            .expect_err("no config file means no reload");
+        assert!(error.to_string().contains("--config"));
     }
 
     #[test]
