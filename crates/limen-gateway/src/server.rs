@@ -436,14 +436,23 @@ async fn ready(State(state): State<Shared>, headers: HeaderMap) -> impl IntoResp
     let mut failed: Vec<&'static str> = Vec::new();
 
     // Budgets, rate limits and idempotency keys: only critical when the
-    // deployment actually shares a snapshot.
+    // deployment actually shares a snapshot. A successful probe still reports
+    // degraded when the last write failed, because a read-only volume passes
+    // the lock check and then loses every charge.
+    let state_probe = state.shared_state.probe().and_then(|()| {
+        if state.shared_state.is_degraded() {
+            Err("the last snapshot write failed; see limen_state_write_errors_total".to_string())
+        } else {
+            Ok(())
+        }
+    });
     push_check(
         &mut checks,
         &mut failed,
         "state",
         state.shared_state.is_shared(),
         verbose,
-        state.shared_state.probe(),
+        state_probe,
     );
     // Audit file: critical only when a durable trail was asked for.
     push_check(
@@ -584,6 +593,9 @@ async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
     // The audit counters live on the trail itself, so they are appended here
     // rather than duplicated into `Metrics` and left to drift.
     let mut body = state.metrics.render();
+    // The shared snapshot is a file on a volume: without these series nobody
+    // notices it growing, or failing to write, until a budget check misbehaves.
+    body.push_str(&state.shared_state.render_metrics());
     body.push_str("# TYPE limen_audit_write_errors_total counter\n");
     body.push_str(&format!(
         "limen_audit_write_errors_total {}\n",
@@ -1545,6 +1557,7 @@ mod tests {
                 replicas: 2,
                 shared_path: Some(path.to_string_lossy().to_string()),
                 lock_timeout_ms: 1_000,
+                ..crate::state::StateConfig::default()
             },
             audit_log_path: Some(audit_path.to_string_lossy().to_string()),
             ..GatewayConfig::default()

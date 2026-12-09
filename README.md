@@ -273,6 +273,34 @@ curl -s http://127.0.0.1:8080/v1/version | jq
 
 It is operator-only: the shape of the posture — how many credentials exist, which paths are public, whether audit signing is on — is sensitive even when no token is returned. Use it to settle "did my env var land" without reading the process environment.
 
+### Shared state is a file with a lifecycle
+
+A replicated deployment points `state.shared_path` at a JSON snapshot on a shared volume. Every mutation takes a lock file, re-reads the snapshot, applies the change and writes it back through an atomic rename, so two replicas cannot interleave. That is the whole mechanism — no Redis, no extra service to page someone about.
+
+Two things in it grow without bound if nobody stops them, and one failure mode is worse than growth:
+
+- **Idempotency keys** carry their insertion time and expire after `state.idempotency_ttl_ms` (default 1h, `0` keeps them forever). Lookup is a map, not a list scan, so replay protection does not get slower with uptime. A hard cap (`state.max_idempotency_keys`, default 100k) evicts the oldest first. Snapshots written by older versions stored a plain array; those are read, stamped as "ancient", and expired at the next prune rather than kept forever.
+- **A snapshot that cannot be parsed is never overwritten.** Previously a read error fell back to an empty default and the next write persisted it — a truncated file silently reset every budget. Now the request is judged against the last good in-process copy, the file is left untouched for an operator, and the replica reports degraded.
+
+```bash
+export LIMEN_STATE_IDEMPOTENCY_TTL_MS=3600000
+export LIMEN_STATE_MAX_IDEMPOTENCY_KEYS=100000
+curl -s http://127.0.0.1:8080/v1/state | jq
+# {"backend":"shared-file","path":"/shared/state.json","degraded":false,"entries":412,
+#  "idempotency_keys":380,"bytes":48213,"write_errors":0,"read_errors":0,"pruned":31,...}
+```
+
+The same numbers are exported so the file stops being invisible:
+
+| Metric | Meaning |
+| --- | --- |
+| `limen_state_write_errors_total` | Writes that failed; every one is a charge that did not land |
+| `limen_state_read_errors_total` | Reads that failed; the trigger for degraded readiness |
+| `limen_state_pruned_total` | Keys evicted by TTL or cap |
+| `limen_state_entries` / `limen_state_idempotency_keys` | Snapshot size in entries |
+| `limen_state_bytes` | Snapshot size on disk |
+| `limen_state_degraded` | `1` while the last access failed |
+
 ## Latency percentiles
 
 `/metrics` previously had only counters, so a P99 was impossible. `limen_http_request_duration_ms` is now a Prometheus histogram with 13 fixed buckets (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000 ms) plus the implicit `+Inf`, and a `_sum` / `_count` per series:

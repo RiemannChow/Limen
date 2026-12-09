@@ -475,6 +475,8 @@ impl GatewayConfig {
     /// | `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
     /// | `LIMEN_REPLICAS` | `state.replicas` |
     /// | `LIMEN_SHARED_STATE_PATH` | `state.shared_path` |
+    /// | `LIMEN_STATE_IDEMPOTENCY_TTL_MS` | `state.idempotency_ttl_ms` |
+    /// | `LIMEN_STATE_MAX_IDEMPOTENCY_KEYS` | `state.max_idempotency_keys` |
     pub fn apply_env_from<F>(&mut self, lookup: F) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
@@ -582,6 +584,13 @@ impl GatewayConfig {
         }
         if let Some(value) = get("LIMEN_SHARED_STATE_PATH") {
             self.state.shared_path = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_STATE_IDEMPOTENCY_TTL_MS") {
+            self.state.idempotency_ttl_ms = parse_u64("LIMEN_STATE_IDEMPOTENCY_TTL_MS", &value)?;
+        }
+        if let Some(value) = get("LIMEN_STATE_MAX_IDEMPOTENCY_KEYS") {
+            self.state.max_idempotency_keys =
+                parse_usize("LIMEN_STATE_MAX_IDEMPOTENCY_KEYS", &value)?;
         }
         // TLS needs both halves; a lone path is a configuration error, not a
         // silent fallback to plaintext.
