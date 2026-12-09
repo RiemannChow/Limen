@@ -125,8 +125,8 @@
   .pipeline-head { display: flex; align-items: center; gap: 10px; margin-bottom: 4px; }
   .pipeline-head h3 { margin: 0; font-size: 14px; font-weight: 700; }
   .pipeline-head .hint { color: var(--faint); font-size: 12px; }
-  .pipe { display: flex; align-items: stretch; gap: 0; margin-top: 18px; overflow-x: auto; padding-bottom: 4px; }
-  .stage { flex: 1 1 0; min-width: 118px; position: relative; }
+  .pipe { display: flex; align-items: stretch; gap: 42px; margin-top: 18px; overflow-x: auto; padding: 6px 4px 10px; }
+  .stage { flex: 1 1 0; min-width: 122px; position: relative; --arrow-color: var(--line); }
   .stage-box {
     border: 1px solid var(--line); border-radius: 11px; background: var(--panel);
     padding: 12px 12px 11px; min-height: 84px; transition: all .3s;
@@ -134,8 +134,24 @@
   .stage-no { font: 700 10px var(--mono); color: var(--faint); letter-spacing: .1em; }
   .stage-name { font-size: 13px; font-weight: 700; margin-top: 5px; color: var(--muted); }
   .stage-detail { font: 11px/1.5 var(--mono); color: var(--faint); margin-top: 5px; word-break: break-all; }
-  .stage-arrow { position: absolute; right: -9px; top: 40px; width: 18px; height: 2px; background: var(--line); z-index: 2; }
-  .stage-arrow::after { content: ''; position: absolute; right: 0; top: -3px; border-left: 6px solid var(--line); border-top: 4px solid transparent; border-bottom: 4px solid transparent; }
+  .stage-arrow {
+    position: absolute; right: -36px; top: 42px; width: 36px; height: 2px; z-index: 2;
+    background: repeating-linear-gradient(90deg, var(--arrow-color) 0 7px, transparent 7px 13px);
+    background-size: 13px 100%;
+    animation: arrow-dash 1s linear infinite;
+  }
+  .stage-arrow::before {
+    content: ''; position: absolute; top: -3px; left: 0; width: 7px; height: 7px;
+    border-radius: 50%; background: var(--arrow-color);
+    box-shadow: 0 0 12px var(--arrow-color);
+    animation: arrow-pulse 1.6s ease-in-out infinite;
+  }
+  .stage-arrow::after {
+    content: ''; position: absolute; right: -1px; top: -4px;
+    border-left: 7px solid var(--arrow-color);
+    border-top: 5px solid transparent; border-bottom: 5px solid transparent;
+    filter: drop-shadow(0 0 5px var(--arrow-color));
+  }
   .stage:last-child .stage-arrow { display: none; }
   .stage.active .stage-box { border-color: var(--cyan); background: rgba(52,229,255,.07); box-shadow: 0 0 0 1px rgba(52,229,255,.12), 0 6px 20px rgba(52,229,255,.08); }
   .stage.active .stage-name { color: var(--cyan); }
@@ -302,17 +318,22 @@
   .ago { color: var(--muted); font: 11.5px var(--mono); }
   .detail-head { display: flex; align-items: center; gap: 12px; margin-bottom: 12px; flex-wrap: wrap; }
 
-  /* flowing packet on active stage arrows */
-  .stage.active .stage-arrow { background: var(--cyan); box-shadow: 0 0 10px rgba(52,229,255,.5); }
-  .stage.active .stage-arrow::after { border-left-color: var(--cyan); }
-  .stage.active .stage-arrow::before {
-    content: ''; position: absolute; top: -2px; left: 0; width: 6px; height: 6px;
-    border-radius: 50%; background: #fff; box-shadow: 0 0 9px var(--cyan);
-    animation: flow 1.1s ease-in-out infinite;
+  /* flowing arrows: default, active and deny states share the same animation */
+  .stage.active { --arrow-color: var(--cyan); }
+  .stage.deny { --arrow-color: var(--red); }
+  .stage.skip { --arrow-color: var(--line-soft, var(--line)); }
+  .stage.active .stage-arrow { animation-duration: .55s; filter: drop-shadow(0 0 6px rgba(52,229,255,.55)); }
+  .stage.deny .stage-arrow { animation-duration: .7s; filter: drop-shadow(0 0 6px rgba(255,95,126,.5)); }
+  .stage.skip .stage-arrow { animation-duration: 1.8s; opacity: .45; }
+  @keyframes arrow-dash { to { background-position: 13px 0; } }
+  @keyframes arrow-pulse {
+    0% { transform: translateX(0); opacity: 0; }
+    25% { opacity: 1; }
+    100% { transform: translateX(26px); opacity: 0; }
   }
-  @keyframes flow { 0% { left: 0; opacity: 0; } 25% { opacity: 1; } 100% { left: 13px; opacity: 0; } }
-  .stage.deny .stage-arrow { background: var(--red); }
-  .stage.deny .stage-arrow::after { border-left-color: var(--red); }
+  @media (prefers-reduced-motion: reduce) {
+    .stage-arrow, .stage-arrow::before { animation: none; }
+  }
   .stage-dur {
     position: absolute; right: 11px; bottom: 9px; font: 700 10px var(--mono);
     color: var(--faint); letter-spacing: .02em;
