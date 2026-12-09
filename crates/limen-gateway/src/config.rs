@@ -319,6 +319,13 @@ pub struct GatewayConfig {
     pub upstream: Option<UpstreamConfig>,
     #[serde(default)]
     pub budgets: BTreeMap<String, AgentBudget>,
+    /// Alert when provider-reported cost differs from the routing estimate by
+    /// more than this percentage.
+    #[serde(default = "default_cost_alert_pct")]
+    pub cost_alert_pct: f64,
+    /// Ignore divergences below this absolute USD amount.
+    #[serde(default = "default_cost_alert_min_usd")]
+    pub cost_alert_min_usd: f64,
     #[serde(default)]
     pub admission: AdmissionConfig,
     #[serde(default)]
@@ -351,6 +358,12 @@ fn default_trace_capacity() -> usize {
 fn default_top_k() -> usize {
     6
 }
+fn default_cost_alert_pct() -> f64 {
+    25.0
+}
+fn default_cost_alert_min_usd() -> f64 {
+    0.000_001
+}
 fn default_audit_log_capacity() -> usize {
     crate::auditlog::DEFAULT_CAPACITY
 }
@@ -374,6 +387,8 @@ impl Default for GatewayConfig {
             top_k: default_top_k(),
             upstream: None,
             budgets: BTreeMap::new(),
+            cost_alert_pct: default_cost_alert_pct(),
+            cost_alert_min_usd: default_cost_alert_min_usd(),
             admission: AdmissionConfig::default(),
             identity: IdentityConfig::default(),
             security: SecurityConfig::default(),
@@ -433,6 +448,8 @@ impl GatewayConfig {
     /// | `LIMEN_TRACE_CAPACITY` | `trace_capacity` |
     /// | `LIMEN_BUS_CAPACITY` | `bus_capacity` |
     /// | `LIMEN_TOP_K` | `top_k` |
+    /// | `LIMEN_COST_ALERT_PCT` | `cost_alert_pct` |
+    /// | `LIMEN_COST_ALERT_MIN_USD` | `cost_alert_min_usd` |
     /// | `LIMEN_JOURNAL_PATH` | `journal_path` |
     /// | `LIMEN_AUDIT_LOG_PATH` | `audit_log_path` |
     /// | `LIMEN_AUDIT_LOG_CAPACITY` | `audit_log_capacity` |
@@ -504,6 +521,12 @@ impl GatewayConfig {
         }
         if let Some(value) = get("LIMEN_TOP_K") {
             self.top_k = parse_usize("LIMEN_TOP_K", &value)?;
+        }
+        if let Some(value) = get("LIMEN_COST_ALERT_PCT") {
+            self.cost_alert_pct = parse_f64("LIMEN_COST_ALERT_PCT", &value)?;
+        }
+        if let Some(value) = get("LIMEN_COST_ALERT_MIN_USD") {
+            self.cost_alert_min_usd = parse_f64("LIMEN_COST_ALERT_MIN_USD", &value)?;
         }
         if let Some(value) = get("LIMEN_JOURNAL_PATH") {
             self.journal_path = if value.is_empty() { None } else { Some(value) };
@@ -664,6 +687,16 @@ impl GatewayConfig {
                     }
                 }
             }
+        }
+        if !self.cost_alert_pct.is_finite() || self.cost_alert_pct < 0.0 {
+            return Err(LimenError::InvalidInput(
+                "cost_alert_pct must be a finite non-negative number".into(),
+            ));
+        }
+        if !self.cost_alert_min_usd.is_finite() || self.cost_alert_min_usd < 0.0 {
+            return Err(LimenError::InvalidInput(
+                "cost_alert_min_usd must be a finite non-negative number".into(),
+            ));
         }
         if self.audit.max_files == 0 {
             return Err(LimenError::InvalidInput(
@@ -859,6 +892,19 @@ fn parse_u64(key: &str, value: &str) -> Result<u64> {
             "{key} must be a non-negative integer, got {value:?}"
         ))
     })
+}
+
+fn parse_f64(key: &str, value: &str) -> Result<f64> {
+    let parsed = value
+        .trim()
+        .parse::<f64>()
+        .map_err(|_| LimenError::InvalidInput(format!("{key} must be a number, got {value:?}")))?;
+    if !parsed.is_finite() || parsed < 0.0 {
+        return Err(LimenError::InvalidInput(format!(
+            "{key} must be a finite non-negative number, got {value:?}"
+        )));
+    }
+    Ok(parsed)
 }
 
 fn parse_u32(key: &str, value: &str) -> Result<u32> {
@@ -1075,6 +1121,21 @@ mod tests {
             config.audit.anchor_url.as_deref(),
             Some("https://anchor.example/tip")
         );
+    }
+
+    #[test]
+    fn cost_alert_thresholds_come_from_the_environment() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_env_from(|key| match key {
+                "LIMEN_COST_ALERT_PCT" => Some("40".into()),
+                "LIMEN_COST_ALERT_MIN_USD" => Some("0.0005".into()),
+                _ => None,
+            })
+            .unwrap();
+        config.validate().unwrap();
+        assert!((config.cost_alert_pct - 40.0).abs() < 1e-9);
+        assert!((config.cost_alert_min_usd - 0.0005).abs() < 1e-9);
     }
 
     #[test]

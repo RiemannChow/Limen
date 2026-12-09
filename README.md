@@ -92,7 +92,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | Consume one message |
 | `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | Replay the immutable log |
 | `GET` | `/v1/agents` | Per-agent fleet overview: requests, allow/deny/escalate, denial rate, tokens, cost, last active |
-| `GET` | `/v1/usage` | Token and estimated-cost totals, plus per-model breakdown |
+| `GET` | `/v1/usage` | Declared/real token totals, settled cost, cost divergences, deadline misses and per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 | `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
 | — | `limen healthcheck` | CLI probe over `/readyz`; exit `0`/`1`, no `curl` needed |
@@ -227,6 +227,21 @@ Buckets are cumulative and labelled by `route` and status class (`2xx`, `4xx`, `
 
 Recording happens in the outermost access-log middleware, so it covers authentication and rate-limit rejections too — a P99 made only of successful requests hides the slow failure path.
 
+## Usage truth, deadlines and cost alerts
+
+Usage is recorded once per turn, at settlement time. When the upstream returns a `usage` block, those provider-reported counts are the billable truth: they replace the caller's declared counts and are priced from the selected model's `ModelSpec`, not from the routing estimate. When no upstream is configured, or the provider omits `usage`, the declared counts are recorded and explicitly labelled `source: "declared"` / `"declared_fallback"` so estimated numbers never masquerade as measured ones.
+
+The settlement is visible in three places: `GET /v1/usage` (`real_*` tokens, `settled_cost_usd`, per-model `settled_cost_usd` / `settled_calls`), the `usage` field of the audit decision entry, and the `usage.settle` trace span. Budgets are charged with the settled token count and cost, not the estimate.
+
+`deadline_ms` is a hard request budget, not a routing hint. The gateway checks it before routing, before the upstream call and before returning, and the remaining budget is passed to the HTTP transport so a slow provider cannot outlive it. A turn that misses the deadline returns `deny` with the elapsed and budgeted milliseconds; if the provider already served the turn, its usage and cost are still settled and returned in `audit.usage`.
+
+| Variable | Purpose | Default |
+| --- | --- | --- |
+| `LIMEN_COST_ALERT_PCT` | Alert when actual cost diverges from the estimate by more than this percentage | `25` |
+| `LIMEN_COST_ALERT_MIN_USD` | Ignore divergences below this absolute USD amount | `0.000001` |
+
+A divergence above both thresholds increments `limen_cost_divergences_total`, adds the absolute delta to `limen_cost_divergence_usd`, emits a `cost.divergence` warning log and writes a `cost.divergence` change entry to the audit trail. `limen_deadline_exceeded_total` counts deadline misses, and `limen_budget_overruns_total` counts turns whose settled cost exceeded the pre-flight budget check.
+
 ## Logging
 
 Every line is one event with a stable name and machine-readable fields, so a collector can index `event`, `status` and `duration_ms` without a regex.
@@ -339,7 +354,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The bus journal and the audit trail are append-only JSONL on local disk; audit entries additionally form a SHA-256 hash chain that can be verified through `/v1/audit/verify`. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits, secret injection, TLS termination, graceful shutdown and single-node audit durability are covered above.
 - The trace store is a bounded in-memory ring that evicts the oldest span at capacity. Eviction is O(1) (`VecDeque::pop_front`); it used to be `Vec::remove(0)`, which shifted the whole ring under the write lock on every span once full — 25.6 µs per span at capacity 2000 versus 1.7 µs now.
 - Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
-- Token monitoring therefore records the `input_tokens` / `expected_output_tokens` declared by the caller and the `cached_tokens` from the KV decision table. Cost is estimated from `ModelSpec` prices. There is no tokenizer or upstream usage verification in this version; wire an adapter to feed real `usage` into `Metrics::record_usage` when you connect a serving stack.
+- Usage is only as truthful as the provider. Limen settles from the upstream `usage` block when one is returned and falls back to the caller's declared counts otherwise; it does not run a local tokenizer. Cost is computed from `ModelSpec` prices, so a provider whose prices differ from that table will show up as a cost divergence rather than being silently absorbed.
 
 ## License
 

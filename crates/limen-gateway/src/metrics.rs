@@ -1,9 +1,11 @@
 //! Lightweight Prometheus-style metrics: counters, latency histograms, and
 //! per-model token usage accounting.
 //!
-//! Usage is recorded from the gateway's own joint routing decisions. The gateway
-//! does not proxy an upstream model in this version, so token counts are the
-//! counts declared by the caller and cost is an estimate from the routing table.
+//! Usage has two sources, kept separate on purpose. When an upstream reports a
+//! `usage` block, that block is the billable truth and is recorded as settled
+//! usage. Otherwise the gateway falls back to the caller's declared token counts
+//! and the routing table's estimate, which stays visible as estimated usage so
+//! operators can tell the two apart.
 
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -18,6 +20,8 @@ struct ModelUsageRaw {
     output_tokens: u64,
     cached_tokens: u64,
     cost_micro_usd: u64,
+    settled_cost_micro_usd: u64,
+    settled_calls: u64,
 }
 
 /// Per-model usage exposed through `/v1/usage`.
@@ -28,6 +32,9 @@ pub struct ModelUsage {
     pub output_tokens: u64,
     pub cached_tokens: u64,
     pub cost_usd: f64,
+    /// Cost computed from provider-reported tokens, not the routing estimate.
+    pub settled_cost_usd: f64,
+    pub settled_calls: u64,
 }
 
 /// Process-wide usage snapshot exposed through `/v1/usage`.
@@ -42,6 +49,12 @@ pub struct UsageSnapshot {
     pub real_cached_tokens: u64,
     pub real_total_tokens: u64,
     pub estimated_cost_usd: f64,
+    /// Cost settled from provider-reported usage.
+    pub settled_cost_usd: f64,
+    pub cost_divergences: u64,
+    pub cost_divergence_usd: f64,
+    pub deadline_exceeded: u64,
+    pub budget_overruns: u64,
     pub budget_rejections: u64,
     pub requests_with_usage: u64,
     pub by_model: BTreeMap<String, ModelUsage>,
@@ -249,9 +262,14 @@ pub struct Metrics {
     output_tokens: AtomicU64,
     cached_tokens: AtomicU64,
     cost_micro_usd: AtomicU64,
+    settled_cost_micro_usd: AtomicU64,
     real_prompt_tokens: AtomicU64,
     real_completion_tokens: AtomicU64,
     real_cached_tokens: AtomicU64,
+    cost_divergences: AtomicU64,
+    cost_divergence_micro_usd: AtomicU64,
+    pub deadline_exceeded: AtomicU64,
+    pub budget_overruns: AtomicU64,
     budget_rejections: AtomicU64,
     /// HTTP request latency, labelled by route and status class.
     pub latency: LatencyHistograms,
@@ -316,23 +334,64 @@ impl Metrics {
         }
     }
 
-    /// Record tokens actually reported by an upstream provider.
-    pub fn record_real_usage(
+    /// Record the final, provider-reported usage for one request. Unlike
+    /// [`Metrics::record_usage`] this is the billable truth: tokens and cost
+    /// come from the upstream `usage` block, not from the routing estimate.
+    pub fn record_settled_usage(
         &self,
+        model: &str,
         prompt_tokens: u64,
         completion_tokens: u64,
         cached_tokens: u64,
+        cost_usd: f64,
     ) {
+        let cached = cached_tokens.min(prompt_tokens);
+        let micros = (cost_usd.max(0.0) * 1_000_000.0).round() as u64;
+        self.input_tokens
+            .fetch_add(prompt_tokens, Ordering::Relaxed);
+        self.output_tokens
+            .fetch_add(completion_tokens, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
+        self.cost_micro_usd.fetch_add(micros, Ordering::Relaxed);
+        self.settled_cost_micro_usd
+            .fetch_add(micros, Ordering::Relaxed);
         self.real_prompt_tokens
             .fetch_add(prompt_tokens, Ordering::Relaxed);
         self.real_completion_tokens
             .fetch_add(completion_tokens, Ordering::Relaxed);
-        self.real_cached_tokens
-            .fetch_add(cached_tokens, Ordering::Relaxed);
+        self.real_cached_tokens.fetch_add(cached, Ordering::Relaxed);
+
+        if let Ok(mut usage) = self.usage.lock() {
+            let entry = usage.entry(model.to_string()).or_default();
+            entry.calls += 1;
+            entry.settled_calls += 1;
+            entry.input_tokens += prompt_tokens;
+            entry.output_tokens += completion_tokens;
+            entry.cached_tokens += cached;
+            entry.cost_micro_usd += micros;
+            entry.settled_cost_micro_usd += micros;
+        }
+    }
+
+    /// Record that the provider-reported cost moved away from the routing
+    /// estimate by more than the configured tolerance.
+    pub fn record_cost_divergence(&self, estimated_usd: f64, actual_usd: f64) {
+        let delta = (actual_usd - estimated_usd).abs();
+        self.cost_divergences.fetch_add(1, Ordering::Relaxed);
+        self.cost_divergence_micro_usd
+            .fetch_add((delta * 1_000_000.0).round() as u64, Ordering::Relaxed);
     }
 
     pub fn bump_budget_rejection(&self) {
         Self::bump(&self.budget_rejections);
+    }
+
+    pub fn bump_deadline_exceeded(&self) {
+        Self::bump(&self.deadline_exceeded);
+    }
+
+    pub fn bump_budget_overrun(&self) {
+        Self::bump(&self.budget_overruns);
     }
 
     /// Consistent view of the aggregate and per-model counters.
@@ -341,9 +400,12 @@ impl Metrics {
         let output_tokens = self.output_tokens.load(Ordering::Relaxed);
         let cached_tokens = self.cached_tokens.load(Ordering::Relaxed);
         let micro_usd = self.cost_micro_usd.load(Ordering::Relaxed);
+        let settled_micro_usd = self.settled_cost_micro_usd.load(Ordering::Relaxed);
         let real_prompt_tokens = self.real_prompt_tokens.load(Ordering::Relaxed);
         let real_completion_tokens = self.real_completion_tokens.load(Ordering::Relaxed);
         let real_cached_tokens = self.real_cached_tokens.load(Ordering::Relaxed);
+        let cost_divergences = self.cost_divergences.load(Ordering::Relaxed);
+        let cost_divergence_micro_usd = self.cost_divergence_micro_usd.load(Ordering::Relaxed);
         let mut requests_with_usage = 0;
         let mut by_model = BTreeMap::new();
 
@@ -358,6 +420,8 @@ impl Metrics {
                         output_tokens: raw.output_tokens,
                         cached_tokens: raw.cached_tokens,
                         cost_usd: raw.cost_micro_usd as f64 / 1_000_000.0,
+                        settled_cost_usd: raw.settled_cost_micro_usd as f64 / 1_000_000.0,
+                        settled_calls: raw.settled_calls,
                     },
                 );
             }
@@ -373,6 +437,11 @@ impl Metrics {
             real_cached_tokens,
             real_total_tokens: real_prompt_tokens + real_completion_tokens,
             estimated_cost_usd: micro_usd as f64 / 1_000_000.0,
+            settled_cost_usd: settled_micro_usd as f64 / 1_000_000.0,
+            cost_divergences,
+            cost_divergence_usd: cost_divergence_micro_usd as f64 / 1_000_000.0,
+            deadline_exceeded: Self::get(&self.deadline_exceeded),
+            budget_overruns: Self::get(&self.budget_overruns),
             budget_rejections: Self::get(&self.budget_rejections),
             requests_with_usage,
             by_model,
@@ -451,6 +520,22 @@ impl Metrics {
                 "limen_real_tokens_total{{direction=\"cached\"}} {}",
                 snapshot.real_cached_tokens
             ),
+            "# TYPE limen_settled_cost_usd counter".to_string(),
+            format!("limen_settled_cost_usd {:.6}", snapshot.settled_cost_usd),
+            "# TYPE limen_cost_divergences_total counter".to_string(),
+            format!("limen_cost_divergences_total {}", snapshot.cost_divergences),
+            "# TYPE limen_cost_divergence_usd counter".to_string(),
+            format!(
+                "limen_cost_divergence_usd {:.6}",
+                snapshot.cost_divergence_usd
+            ),
+            "# TYPE limen_deadline_exceeded_total counter".to_string(),
+            format!(
+                "limen_deadline_exceeded_total {}",
+                snapshot.deadline_exceeded
+            ),
+            "# TYPE limen_budget_overruns_total counter".to_string(),
+            format!("limen_budget_overruns_total {}", snapshot.budget_overruns),
             "# TYPE limen_budget_rejections_total counter".to_string(),
             format!(
                 "limen_budget_rejections_total {}",
@@ -468,6 +553,8 @@ impl Metrics {
         lines.push("# TYPE limen_model_requests_total counter".to_string());
         lines.push("# TYPE limen_model_tokens_total counter".to_string());
         lines.push("# TYPE limen_model_estimated_cost_usd counter".to_string());
+        lines.push("# TYPE limen_model_settled_cost_usd counter".to_string());
+        lines.push("# TYPE limen_model_settled_requests_total counter".to_string());
         for (model, usage) in &snapshot.by_model {
             let model = escape_label(model);
             lines.push(format!(
@@ -489,6 +576,14 @@ impl Metrics {
             lines.push(format!(
                 "limen_model_estimated_cost_usd{{model=\"{model}\"}} {:.6}",
                 usage.cost_usd
+            ));
+            lines.push(format!(
+                "limen_model_settled_cost_usd{{model=\"{model}\"}} {:.6}",
+                usage.settled_cost_usd
+            ));
+            lines.push(format!(
+                "limen_model_settled_requests_total{{model=\"{model}\"}} {}",
+                usage.settled_calls
             ));
         }
         let mut body = lines.join("\n");
@@ -623,6 +718,25 @@ mod tests {
         let mut out = String::new();
         histograms.render("d", &mut out);
         assert!(out.is_empty(), "no series must mean no TYPE line");
+    }
+
+    #[test]
+    fn settled_usage_is_the_billable_truth() {
+        let metrics = Metrics::new();
+        metrics.record_settled_usage("model-a", 900, 100, 300, 0.0042);
+        metrics.record_cost_divergence(0.003, 0.0042);
+        let snapshot = metrics.usage_snapshot();
+        assert_eq!(snapshot.input_tokens, 900);
+        assert_eq!(snapshot.output_tokens, 100);
+        assert_eq!(snapshot.cached_tokens, 300);
+        assert_eq!(snapshot.real_prompt_tokens, 900);
+        assert_eq!(snapshot.real_completion_tokens, 100);
+        assert!((snapshot.settled_cost_usd - 0.0042).abs() < 1e-9);
+        assert_eq!(snapshot.cost_divergences, 1);
+        assert!((snapshot.cost_divergence_usd - 0.0012).abs() < 1e-9);
+        let model = &snapshot.by_model["model-a"];
+        assert_eq!(model.settled_calls, 1);
+        assert!((model.settled_cost_usd - 0.0042).abs() < 1e-9);
     }
 
     #[test]
