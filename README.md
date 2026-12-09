@@ -96,6 +96,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
 | `GET` | `/v1/version` | Build identity: crate version, commit, build time, policy and graph digests (public) |
 | `GET` | `/v1/config/effective` | Effective config after file plus env overrides, every secret redacted (operator only) |
+| `POST` | `/v1/admin/reload` | Rotate credentials from the config file without a restart; policy changes are refused (operator only) |
 | `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
 | — | `limen healthcheck` | CLI probe over `/readyz`; exit `0`/`1`, no `curl` needed |
 
@@ -165,6 +166,32 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 ```
 
 The console stays usable with auth on: the header carries a credential chip that stores the token in `sessionStorage` and sends it as `Authorization: Bearer` on every console request. Without a token the chip reads `未鉴权` and a rejected call points at it instead of failing silently.
+
+### Rotating credentials without a rollout
+
+A token lives in one place — the config file — so rotation is: edit the file, then either `kill -HUP <pid>` or `POST /v1/admin/reload`. The set is swapped in one atomic step; a request sees either the old set or the new one, never a half-applied mixture.
+
+```bash
+# stage 1: add the new token as active, keep the old one accepted
+jq '.security.principals[0].token = "new" | .security.principals[0].previous_tokens = ["old"]' \
+  /etc/limen/config.json > /tmp/c && mv /tmp/c /etc/limen/config.json
+kill -HUP "$(pidof limen)"
+
+# stage 2: after every client has moved, drop the retired token
+jq '.security.principals[0].previous_tokens = []' /etc/limen/config.json > /tmp/c \
+  && mv /tmp/c /etc/limen/config.json
+kill -HUP "$(pidof limen)"
+```
+
+`POST /v1/admin/reload` is operator-only and answers with fingerprints, never tokens:
+
+```json
+{"reloaded":true,"credentials":{"tokens":0,"principals":2,
+  "added":["9f2c1e0a7b3d4c58"],"removed":["41ab07d2c9e15f60"]},
+ "policy_digest":"...","graph_digest":"..."}
+```
+
+The reload is deliberately narrow. Only credentials move; limits, public paths, the rate limiter, the policy and the tool graph are untouched, so a rotation cannot widen access by accident. A policy or graph edit is refused with `restart required`, because those must pass the startup golden gate before they judge traffic — that gate is the whole reason a policy change is not a hot reload. Every reload writes a `security.reload` change entry to the audit trail.
 
 ## Transport and lifecycle
 

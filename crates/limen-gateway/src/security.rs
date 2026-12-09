@@ -26,7 +26,7 @@ use axum::Json;
 use ring::digest;
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
 use crate::config::{PrincipalCredential, SecurityConfig};
@@ -101,10 +101,69 @@ pub struct SecurityPolicy {
     pub public_paths: Vec<String>,
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
-    tokens: Vec<String>,
-    credentials: Vec<Credential>,
+    /// Accepted credentials. Behind a lock so a rotation can swap the whole set
+    /// in one step while requests are in flight: a request either sees the old
+    /// set or the new one, never a half-applied mixture.
+    credentials: RwLock<Arc<CredentialSet>>,
     limiter: Option<RateLimiter>,
     shared: Option<crate::state::SharedState>,
+}
+
+/// Everything a presented token can be checked against, swapped as a unit.
+#[derive(Debug, Clone, Default)]
+struct CredentialSet {
+    /// Legacy unscoped tokens: `principal` becomes `token:<fingerprint>`.
+    tokens: Vec<String>,
+    credentials: Vec<Credential>,
+}
+
+impl CredentialSet {
+    fn from_config(config: &SecurityConfig) -> Self {
+        let tokens = config
+            .tokens
+            .iter()
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty())
+            .collect();
+        let credentials = config
+            .principals
+            .iter()
+            .map(Credential::from_config)
+            .collect();
+        Self {
+            tokens,
+            credentials,
+        }
+    }
+
+    /// Sorted fingerprints of every accepted token.
+    ///
+    /// Rotation reports are built from these: an operator needs to know that
+    /// *a* credential changed, never which token it was.
+    fn fingerprints(&self) -> Vec<String> {
+        let mut fingerprints: Vec<String> = self
+            .tokens
+            .iter()
+            .chain(
+                self.credentials
+                    .iter()
+                    .flat_map(|entry| entry.tokens.iter()),
+            )
+            .map(|token| token_fingerprint(token))
+            .collect();
+        fingerprints.sort();
+        fingerprints.dedup();
+        fingerprints
+    }
+}
+
+/// What a credential reload changed, in fingerprint form.
+#[derive(Debug, Clone, Default, serde::Serialize)]
+pub struct CredentialReload {
+    pub tokens: usize,
+    pub principals: usize,
+    pub added: Vec<String>,
+    pub removed: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -144,17 +203,6 @@ impl SecurityPolicy {
     }
 
     pub fn with_shared(config: &SecurityConfig, shared: Option<crate::state::SharedState>) -> Self {
-        let tokens = config
-            .tokens
-            .iter()
-            .map(|token| token.trim().to_string())
-            .filter(|token| !token.is_empty())
-            .collect();
-        let credentials = config
-            .principals
-            .iter()
-            .map(Credential::from_config)
-            .collect();
         let limiter = if config.rate_limit_rps == 0 {
             None
         } else {
@@ -171,11 +219,52 @@ impl SecurityPolicy {
                 .collect(),
             max_body_bytes: config.max_body_bytes,
             max_concurrency: config.max_concurrency,
-            tokens,
-            credentials,
+            credentials: RwLock::new(Arc::new(CredentialSet::from_config(config))),
             limiter,
             shared,
         }
+    }
+
+    /// Current credential set, cloned out of the lock so callers never hold it
+    /// across the constant-time comparison loops.
+    fn credential_set(&self) -> Arc<CredentialSet> {
+        match self.credentials.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    /// Replace the accepted credentials in one atomic step.
+    ///
+    /// Used by `POST /v1/admin/reload` and `SIGHUP`. Nothing else in the policy
+    /// moves: limits, public paths and the rate limiter are unchanged, so a
+    /// rotation cannot accidentally widen access. Policy and tool-graph changes
+    /// are rejected before this point, because they must pass the startup
+    /// golden gate.
+    pub fn reload(&self, config: &SecurityConfig) -> CredentialReload {
+        let previous = self.credential_set();
+        let next = Arc::new(CredentialSet::from_config(config));
+        let before = previous.fingerprints();
+        let after = next.fingerprints();
+        let report = CredentialReload {
+            tokens: next.tokens.len(),
+            principals: next.credentials.len(),
+            added: after
+                .iter()
+                .filter(|fingerprint| !before.contains(fingerprint))
+                .cloned()
+                .collect(),
+            removed: before
+                .iter()
+                .filter(|fingerprint| !after.contains(fingerprint))
+                .cloned()
+                .collect(),
+        };
+        match self.credentials.write() {
+            Ok(mut guard) => *guard = next,
+            Err(poisoned) => *poisoned.into_inner() = next,
+        }
+        report
     }
 
     pub fn rate_limit_rps(&self) -> u32 {
@@ -203,9 +292,10 @@ impl SecurityPolicy {
         if presented.is_empty() {
             return None;
         }
+        let set = self.credential_set();
         let mut matched = false;
         let mut found = None;
-        for token in &self.tokens {
+        for token in &set.tokens {
             matched |= constant_time_eq(token.as_bytes(), presented.as_bytes());
         }
         if matched {
@@ -216,7 +306,7 @@ impl SecurityPolicy {
                 credential_fingerprint: token_fingerprint(presented),
             });
         }
-        for credential in &self.credentials {
+        for credential in &set.credentials {
             let mut credential_match = false;
             for token in &credential.tokens {
                 credential_match |= constant_time_eq(token.as_bytes(), presented.as_bytes());
@@ -501,6 +591,78 @@ mod tests {
 
         headers.insert(header::AUTHORIZATION, HeaderValue::from_static("Bearer "));
         assert_eq!(presented_token(&headers), None);
+    }
+
+    #[test]
+    fn reload_swaps_the_credential_set_in_one_step() {
+        let policy = policy(SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "token-v1".into(),
+                previous_tokens: vec![],
+                scopes: vec!["tool:weather".into()],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        });
+        assert!(policy.accepts("token-v1"));
+
+        let report = policy.reload(&SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "token-v2".into(),
+                previous_tokens: vec![],
+                scopes: vec!["tool:weather".into()],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        });
+
+        // The old token is gone in the same instant the new one appears: a
+        // rotation window is expressed with `previous_tokens`, not by leaving
+        // both sets live by accident.
+        assert!(!policy.accepts("token-v1"));
+        assert!(policy.accepts("token-v2"));
+        assert_eq!(report.principals, 1);
+        assert_eq!(report.added.len(), 1);
+        assert_eq!(report.removed.len(), 1);
+        // Reports identify credentials by fingerprint, never by value.
+        assert!(!format!("{report:?}").contains("token-v"));
+    }
+
+    #[test]
+    fn reload_keeps_the_rotation_window_open() {
+        let policy = policy(SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "old".into(),
+                previous_tokens: vec![],
+                scopes: vec![],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        });
+
+        // Stage two: the new token is active, the old one is retired but still
+        // accepted until the next deploy removes it from `previous_tokens`.
+        let report = policy.reload(&SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "new".into(),
+                previous_tokens: vec!["old".into()],
+                scopes: vec![],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        });
+        assert!(policy.accepts("new"));
+        assert!(policy.accepts("old"));
+        assert_eq!(report.added.len(), 1);
+        assert!(report.removed.is_empty());
     }
 
     #[test]
