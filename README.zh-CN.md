@@ -179,6 +179,15 @@ security: auth on (1 token(s)); body<=2097152 bytes; concurrency<=512; rate 200 
 
 这个顺序才是重点：`/healthz` 说的是"进程还活着"，`/readyz` 说的是"把流量发给我"。把两者混为一谈，正是滚动重启变成一片客户端错误的根本原因。
 
+**就绪检查看依赖，不只看排空标记。** 一个写不了审计、读不到共享快照的副本是"活着但没用"：它会照常收流量、照常裁决，然后把裁决理由弄丢。所以 `/readyz` 报告三种状态——`ready`、`draining`、`degraded`——最后一种返回 `503`：
+
+```bash
+curl -s http://127.0.0.1:8080/readyz | jq
+# {"status":"ready","checks":{"state":"ok","audit":"ok","upstream":"configured"},"failed":[]}
+```
+
+`state` 只在配置了 `state.shared_path` 时是关键项，`audit` 只在配置了 `audit_log_path` 时是关键项。探针会获取状态写锁并重新读取快照，因此被截断的文件、残留的锁文件、被卸载的卷，都会在下一个请求"对着空快照把预算清零"之前被发现。失败细节不对匿名调用方返回（错误信息里带路径），携带 operator 凭据时才展示。
+
 ```bash
 export LIMEN_LISTEN=0.0.0.0:8443
 export LIMEN_TLS_CERT=/etc/limen/cert.pem

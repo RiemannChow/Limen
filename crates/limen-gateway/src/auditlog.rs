@@ -271,6 +271,29 @@ impl AuditTrail {
         self.path.is_some()
     }
 
+    /// Readiness probe for the durable sink.
+    ///
+    /// Opens the trail file for append (creating it if it was rotated away) and
+    /// checks that its directory still exists. A full disk, an unmounted volume
+    /// or a deleted directory is otherwise invisible until the first write
+    /// fails, which for an audit trail is exactly the wrong time to find out.
+    pub fn probe(&self) -> std::result::Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() && !parent.is_dir() {
+                return Err(format!("audit directory {} is missing", parent.display()));
+            }
+        }
+        OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(path)
+            .map(|_| ())
+            .map_err(|error| format!("cannot open audit trail {}: {error}", path.display()))
+    }
+
     pub fn status(&self) -> Value {
         let mut base = match self.state.lock() {
             Ok(state) => json!({

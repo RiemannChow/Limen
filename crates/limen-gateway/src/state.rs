@@ -97,6 +97,28 @@ impl SharedState {
         self.path.is_some()
     }
 
+    /// Readiness probe: can this replica still reach, parse and lock the
+    /// snapshot?
+    ///
+    /// Cheap on purpose — a probe runs every few seconds, so it takes the write
+    /// lock (proving the directory is writable, not just readable), reads the
+    /// file, and releases. A snapshot that has been truncated, corrupted or
+    /// unmounted shows up here instead of surfacing as silently reset budgets
+    /// on the next request.
+    pub fn probe(&self) -> std::result::Result<(), String> {
+        let Some(path) = &self.path else {
+            return Ok(());
+        };
+        let guard = FileLock::acquire(path, self.lock_timeout_ms.min(500))
+            .map_err(|error| error.to_string())?;
+        let result = match read_state(path) {
+            Ok(_) => Ok(()),
+            Err(error) => Err(error.to_string()),
+        };
+        drop(guard);
+        result
+    }
+
     pub fn write_errors(&self) -> u64 {
         self.write_errors.load(Ordering::Relaxed)
     }
