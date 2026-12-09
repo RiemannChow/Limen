@@ -12,6 +12,7 @@ mod golden;
 mod logging;
 mod metrics;
 mod pipeline;
+mod provenance;
 mod runtime;
 mod security;
 mod server;
@@ -118,6 +119,13 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     "listen": listen,
                     "scheme": scheme,
                     "version": env!("CARGO_PKG_VERSION"),
+                    "git_sha": provenance::git_sha(),
+                    "build_time": provenance::build_time(),
+                    "profile": provenance::profile(),
+                    "config_path": config.source_path,
+                    "policy_version": config.policy().version,
+                    "policy_digest": config.policy().digest(),
+                    "graph_digest": config.tool_graph().digest(),
                     "auth": config.security.require_auth,
                     "tokens": config.security.tokens.len(),
                     "max_body_bytes": config.security.max_body_bytes,

@@ -341,6 +341,11 @@ pub struct GatewayConfig {
     /// Replication and shared-state settings.
     #[serde(default)]
     pub state: StateConfig,
+    /// File this config was loaded from, if any. Not part of the schema: it is
+    /// runtime provenance, used by `/v1/config/effective` and credential
+    /// reload, so a config cannot smuggle in a different source path.
+    #[serde(skip)]
+    pub source_path: Option<String>,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -396,6 +401,7 @@ impl Default for GatewayConfig {
             runtime: RuntimeConfig::default(),
             tenants: TenantConfig::default(),
             state: StateConfig::default(),
+            source_path: None,
         }
     }
 }
@@ -417,6 +423,7 @@ impl GatewayConfig {
             Some(path) => Self::from_file_unvalidated(path)?,
             None => Self::default(),
         };
+        config.source_path = path.map(|path| path.to_string());
         config.apply_env()?;
         config.validate()?;
         Ok(config)
@@ -865,6 +872,100 @@ impl GatewayConfig {
 
     pub fn models(&self) -> Vec<ModelSpec> {
         self.models.clone().unwrap_or_else(ModelSpec::demo_models)
+    }
+
+    /// Effective configuration with every secret replaced by a presence marker.
+    ///
+    /// This is what `/v1/config/effective` returns. Operators need to confirm
+    /// which values actually took effect after a file edit plus env overrides;
+    /// they must never be handed the credentials themselves, so tokens become
+    /// counts, keys become `{"set": true}`, and principals keep their identity
+    /// and scopes but not their token material.
+    pub fn redacted(&self) -> serde_json::Value {
+        use serde_json::json;
+
+        let presence = |value: &Option<String>| match value {
+            Some(text) if !text.trim().is_empty() => json!({"set": true}),
+            _ => json!({"set": false}),
+        };
+
+        let principals: Vec<serde_json::Value> = self
+            .security
+            .principals
+            .iter()
+            .map(|credential| {
+                json!({
+                    "principal": credential.principal,
+                    "role": credential.role,
+                    "scopes": credential.scopes,
+                    "tokens": 1 + credential.previous_tokens.len(),
+                })
+            })
+            .collect();
+
+        let audit = json!({
+            "path": self.audit_log_path,
+            "capacity": self.audit_log_capacity,
+            "max_bytes": self.audit.max_bytes,
+            "max_files": self.audit.max_files,
+            "retention_days": self.audit.retention_days,
+            "sink_url": self.audit.sink_url,
+            "sink_token": presence(&self.audit.sink_token),
+            "sink_timeout_ms": self.audit.sink_timeout_ms,
+            "signing_key": presence(&self.audit.signing_key),
+            "anchor_url": self.audit.anchor_url,
+            "anchor_every": self.audit.anchor_every,
+            "log_reads": self.audit.log_reads,
+        });
+
+        json!({
+            "source_path": self.source_path,
+            "policy_version": self.policy().version,
+            "policy_digest": self.policy().digest(),
+            "graph_digest": self.tool_graph().digest(),
+            "golden_gate": self.golden_gate.is_some(),
+            "security": {
+                "require_auth": self.security.require_auth,
+                "public_paths": self.security.public_paths,
+                "max_body_bytes": self.security.max_body_bytes,
+                "max_concurrency": self.security.max_concurrency,
+                "rate_limit_rps": self.security.rate_limit_rps,
+                "rate_limit_burst": self.security.rate_limit_burst,
+                "tokens": {"count": self.security.tokens.len()},
+                "principals": principals,
+            },
+            "identity": {
+                "require_identity": self.identity.require_identity,
+                "audience": self.identity.audience,
+                "secret": presence(&Some(self.identity.secret.clone())),
+                "max_delegation_depth": self.identity.max_delegation_depth,
+                "allow_dev_signing": self.identity.allow_dev_signing,
+            },
+            "upstream": self.upstream.as_ref().map(|upstream| json!({
+                "endpoint": upstream.endpoint,
+                "api_key": presence(&upstream.api_key),
+                "timeout_ms": upstream.timeout_ms,
+                "max_retries": upstream.max_retries,
+            })),
+            "audit": audit,
+            "state": {
+                "replicas": self.state.replicas,
+                "backend": if self.state.shared_path.is_some() { "shared-file" } else { "memory" },
+                "path": self.state.shared_path,
+                "lock_timeout_ms": self.state.lock_timeout_ms,
+            },
+            "tls": self.tls.as_ref().map(|tls| json!({
+                "enabled": true,
+                "cert_path": tls.cert_path,
+                "key_path": "<redacted>",
+            })),
+            "models": self.models().iter().map(|model| model.id.clone()).collect::<Vec<_>>(),
+            "tools": self.tools.iter().map(|tool| tool.name.clone()).collect::<Vec<_>>(),
+            "budgets": self.budgets.keys().collect::<Vec<_>>(),
+            "trace_capacity": self.trace_capacity,
+            "cache_capacity_bytes": self.cache_capacity_bytes,
+            "top_k": self.top_k,
+        })
     }
 }
 

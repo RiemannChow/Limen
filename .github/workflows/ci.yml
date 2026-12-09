@@ -84,5 +84,10 @@ jobs:
           context: .
           push: false
           load: false
+          # Stamp provenance so the smoke test below can assert that
+          # `/v1/version` reports this exact commit rather than `unknown`.
+          build-args: |
+            LIMEN_GIT_SHA=${{ github.sha }}
+            LIMEN_BUILD_TIME=${{ github.run_id }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

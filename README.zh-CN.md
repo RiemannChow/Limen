@@ -94,6 +94,8 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/agents` | 按 Agent 的舰队总览：请求数、允许/拒绝/升级、拒绝率、token、成本、最近活跃 |
 | `GET` | `/v1/usage` | 声明/真实 token 合计、结算成本、成本偏离、deadline 超时与按模型拆分 |
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
+| `GET` | `/v1/version` | 构建标识：crate 版本、commit、构建时间、策略与工具图摘要（公开） |
+| `GET` | `/v1/config/effective` | 文件加环境变量覆盖后的实际配置，所有密钥脱敏（仅 operator） |
 | `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
 | — | `limen healthcheck` | 基于 `/readyz` 的 CLI 探针，退出码 `0`/`1`，不需要 `curl` |
 
@@ -109,7 +111,7 @@ SDK 契约刻意让未知或损坏的 decision 一律拒绝（即使 `fail-open`
 
 ## 安全边界
 
-`limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/readyz`、`/metrics`）之外的全部路由：
+`limen serve` 默认是本地 demo，配置之后就是一道锁住的门。三道关卡在所有 handler 之前执行，覆盖除公开路径（`/`、`/console`、`/healthz`、`/readyz`、`/metrics`、`/v1/version`）之外的全部路由：
 
 | 关卡 | 行为 | 配置项 |
 | --- | --- | --- |
@@ -209,6 +211,31 @@ limen healthcheck --url http://127.0.0.1:8080/readyz --timeout-ms 2000
 2xx 退出 `0`，否则 `1`；不给 `--url` 时读 `LIMEN_HEALTHCHECK_URL`。Kubernetes 里存活探针指 `/healthz`、就绪探针指 `/readyz`：排空期间前者继续 `200`，后者返回 `503`。
 
 `.github/workflows/ci.yml` 跑 `cargo fmt --check`、`cargo clippy -D warnings`、`cargo test`，再重跑一遍上面的参考数字（防止 README 与行为漂移），以及一次不发布任何东西的 Docker 构建。
+
+### 溯源：跑的是哪个 build、哪份配置
+
+发布后第一个问题永远是"这是哪个版本，加载了什么配置"。两个答案都只要一次请求：
+
+```bash
+curl -s http://127.0.0.1:8080/v1/version | jq
+# {"service":"limen","version":"0.1.0","git_sha":"a1b2c3d","build_time":"2026-12-09T10:00:00Z",
+#  "profile":"release","target":"aarch64-macos","started_at_unix_ms":1765300000000,
+#  "uptime_ms":93210,"policy_version":"prod-v1","policy_digest":"9f2c1e...",
+#  "graph_digest":"41ab07...","replicas":2,"config_path":"/etc/limen/config.json"}
+```
+
+`git_sha` 与 `build_time` 是 CI 注入的编译期常量（`LIMEN_GIT_SHA`、`LIMEN_BUILD_TIME` 构建参数）；本地 `cargo build` 会如实报告 `unknown`，不会编造 commit。`policy_digest` 和 `graph_digest` 是判断两个 pod 是否在用同一套规则裁决流量的唯一可靠依据——`policy_version` 是人手写的标签，摘要才是内容本身。
+
+`/v1/config/effective` 返回文件加上全部 `LIMEN_*` 覆盖后真正生效的配置，每个密钥替换为存在性标记：
+
+```json
+{"security":{"require_auth":true,"tokens":{"count":2},
+  "principals":[{"principal":"agent:planner","role":"agent","scopes":["tool:weather"],"tokens":2}]},
+ "audit":{"signing_key":{"set":true},"sink_token":{"set":true}},
+ "identity":{"secret":{"set":true}}}
+```
+
+它只允许 operator 调用：安全姿态的形状（有几个凭据、哪些路径公开、审计签名是否开启）本身就是敏感信息，即使不返回任何 token。用它确认"我的环境变量到底有没有生效"，不必去翻进程环境。
 
 ## 延迟分位数
 

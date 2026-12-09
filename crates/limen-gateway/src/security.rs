@@ -34,7 +34,16 @@ use crate::pipeline::Gateway;
 
 /// Routes reachable without a credential: liveness, readiness, metrics, and the
 /// static console shell. Everything else is protected.
-pub const DEFAULT_PUBLIC_PATHS: [&str; 5] = ["/", "/console", "/healthz", "/readyz", "/metrics"];
+pub const DEFAULT_PUBLIC_PATHS: [&str; 6] = [
+    "/",
+    "/console",
+    "/healthz",
+    "/readyz",
+    "/metrics",
+    // Build identity only: no config values, no credentials. Operators and
+    // load balancers need it before a credential is provisioned.
+    "/v1/version",
+];
 
 /// Header accepted in addition to `Authorization: Bearer <token>`.
 pub const TOKEN_HEADER: &str = "x-limen-token";

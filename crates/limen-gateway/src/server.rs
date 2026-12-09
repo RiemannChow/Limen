@@ -254,6 +254,7 @@ pub fn router(state: Shared) -> Router {
         .route("/healthz", get(health))
         .route("/readyz", get(ready))
         .route("/metrics", get(metrics))
+        .route("/v1/version", get(version))
         .merge(protected)
         // Outermost so the timing covers auth and rate-limit rejections too.
         .layer(middleware::from_fn_with_state(state.clone(), access_log))
@@ -327,6 +328,7 @@ async fn access_log(State(state): State<Shared>, request: Request, next: Next) -
 fn protected_routes() -> Router<Shared> {
     Router::new()
         .route("/v1/usage", get(usage))
+        .route("/v1/config/effective", get(effective_config))
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/tenants", get(tenant_stats))
@@ -394,6 +396,53 @@ async fn ready(State(state): State<Shared>) -> impl IntoResponse {
         )
             .into_response()
     }
+}
+
+/// Build identity of the running process.
+///
+/// Answers "which build is this" without shell access: crate version, commit,
+/// build time, compile profile, and the policy/graph digests that decide how
+/// traffic is judged. Public because it exposes no configuration values and
+/// probes need it before a credential is provisioned.
+async fn version(State(state): State<Shared>) -> Json<JsonValue> {
+    Json(json!({
+        "service": "limen",
+        "version": crate::provenance::VERSION,
+        "git_sha": crate::provenance::git_sha(),
+        "build_time": crate::provenance::build_time(),
+        "profile": crate::provenance::profile(),
+        "target": crate::provenance::target(),
+        "started_at_unix_ms": state.started_at_unix_ms,
+        "uptime_ms": state.metrics.uptime_ms(),
+        "policy_version": state.policy_version,
+        "policy_digest": state.policy_digest,
+        "graph_digest": state.graph_digest,
+        "replicas": state.replicas,
+        "config_path": state.config_path,
+    }))
+}
+
+/// Effective configuration, with every secret replaced by a presence marker.
+///
+/// Operator-only: the shape of the security posture (which paths are public,
+/// how many credentials exist, whether audit signing is on) is itself sensitive
+/// even though no credential value is returned.
+async fn effective_config(
+    State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
+) -> ApiResult<Json<JsonValue>> {
+    if state.security.require_auth {
+        let principal = principal.ok_or_else(|| {
+            ApiError::from(LimenError::Denied("authentication is required".into()))
+        })?;
+        if !principal.is_operator() {
+            return Err(LimenError::Denied(
+                "only operator credentials may read the effective config".into(),
+            )
+            .into());
+        }
+    }
+    Ok(Json(state.config().redacted()))
 }
 
 async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
@@ -1109,6 +1158,122 @@ mod tests {
             .unwrap();
         let json = serde_json::from_slice(&body).unwrap_or(JsonValue::Null);
         (status, json)
+    }
+
+    #[tokio::test]
+    async fn version_endpoint_reports_build_and_policy_identity() {
+        let mut config = guarded_config();
+        config.policy = Some(limen_audit::Policy::default());
+        config.tool_graph = Some(limen_audit::ToolGraph::demo());
+        let app = router_with(config);
+
+        // Public: a probe has no credential yet, and nothing here is secret.
+        let response = app.oneshot(get_req("/v1/version")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["service"], "limen");
+        assert_eq!(json["version"], env!("CARGO_PKG_VERSION"));
+        assert!(json["git_sha"].as_str().is_some());
+        assert!(json["profile"].as_str().is_some());
+        assert!(
+            json["policy_digest"]
+                .as_str()
+                .is_some_and(|digest| !digest.is_empty()),
+            "policy digest must be reported so two pods can be compared"
+        );
+        assert!(
+            json["graph_digest"]
+                .as_str()
+                .is_some_and(|digest| !digest.is_empty()),
+            "graph digest must be reported"
+        );
+        assert!(json["started_at_unix_ms"].as_u64().is_some());
+    }
+
+    #[tokio::test]
+    async fn effective_config_is_operator_only_and_never_leaks_secrets() {
+        let mut config = GatewayConfig::default();
+        config.security.require_auth = true;
+        config.security.tokens = vec!["legacy-secret-token".into()];
+        config.security.principals = vec![
+            crate::config::PrincipalCredential {
+                principal: "agent:planner".into(),
+                token: "agent-secret-token".into(),
+                previous_tokens: vec!["agent-retired-token".into()],
+                scopes: vec!["tool:weather".into()],
+                role: "agent".into(),
+            },
+            crate::config::PrincipalCredential {
+                principal: "human:alice".into(),
+                token: "operator-secret-token".into(),
+                previous_tokens: vec![],
+                scopes: vec!["*".into()],
+                role: "operator".into(),
+            },
+        ];
+        config.identity.secret = "identity-signing-secret".into();
+        config.audit.signing_key = Some("audit-hmac-secret".into());
+        config.audit.sink_token = Some("sink-bearer-secret".into());
+        config.upstream = Some(crate::upstream::UpstreamConfig {
+            endpoint: "http://127.0.0.1:9/v1/chat/completions".into(),
+            api_key: Some("upstream-api-secret".into()),
+            ..crate::upstream::UpstreamConfig::default()
+        });
+        let app = router_with(config);
+
+        // An agent credential authenticates but must not read the posture.
+        let forbidden = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/config/effective")
+                    .header("authorization", "Bearer agent-secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/config/effective")
+                    .header("authorization", "Bearer operator-secret-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let text = String::from_utf8(body.to_vec()).unwrap();
+        for secret in [
+            "legacy-secret-token",
+            "agent-secret-token",
+            "agent-retired-token",
+            "operator-secret-token",
+            "identity-signing-secret",
+            "audit-hmac-secret",
+            "sink-bearer-secret",
+            "upstream-api-secret",
+        ] {
+            assert!(
+                !text.contains(secret),
+                "effective config leaked `{secret}`: {text}"
+            );
+        }
+        let json: JsonValue = serde_json::from_str(&text).unwrap();
+        assert_eq!(json["security"]["tokens"]["count"], 1);
+        assert_eq!(json["security"]["principals"][0]["tokens"], 2);
+        assert_eq!(json["audit"]["signing_key"]["set"], true);
+        assert_eq!(json["identity"]["secret"]["set"], true);
+        assert_eq!(json["upstream"]["api_key"]["set"], true);
     }
 
     #[tokio::test]
