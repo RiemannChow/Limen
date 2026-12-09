@@ -386,16 +386,94 @@ async fn health(State(state): State<Shared>) -> Json<JsonValue> {
 /// Readiness probe. Distinguishes "alive but draining" from "ready", so a
 /// rolling restart removes the instance from rotation before the listener
 /// closes instead of letting clients discover it through timeouts.
-async fn ready(State(state): State<Shared>) -> impl IntoResponse {
-    if state.readiness.is_ready() {
-        (StatusCode::OK, Json(json!({"status": "ready"}))).into_response()
-    } else {
-        (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(json!({"status": "draining"})),
-        )
-            .into_response()
+/// Append one dependency result to the readiness payload.
+///
+/// Error text is only rendered for an operator credential: `/readyz` is public
+/// and a filesystem path in an error message is not something to hand out.
+fn push_check(
+    checks: &mut serde_json::Map<String, JsonValue>,
+    failed: &mut Vec<&'static str>,
+    name: &'static str,
+    critical: bool,
+    verbose: bool,
+    outcome: std::result::Result<(), String>,
+) {
+    match outcome {
+        Ok(()) => {
+            checks.insert(name.into(), json!("ok"));
+        }
+        Err(error) => {
+            if critical {
+                failed.push(name);
+            }
+            checks.insert(
+                name.into(),
+                if verbose {
+                    json!({"state": "failed", "error": error})
+                } else {
+                    json!("failed")
+                },
+            );
+        }
     }
+}
+
+/// Readiness probe.
+///
+/// Three states an orchestrator must act on differently: `ready` (send
+/// traffic), `draining` (shutdown in progress, stop sending), and `degraded`
+/// (a dependency the gateway promises to use is unusable). "The process is up"
+/// is not the same claim as "this replica can audit what it decides".
+async fn ready(State(state): State<Shared>, headers: HeaderMap) -> impl IntoResponse {
+    // Readiness is public, so it runs outside the auth middleware. An operator
+    // credential is still honoured when presented, to unlock the failure detail.
+    let verbose = presented_token(&headers)
+        .and_then(|token| state.security.resolve(token))
+        .is_some_and(|principal| principal.is_operator());
+
+    let mut checks = serde_json::Map::new();
+    let mut failed: Vec<&'static str> = Vec::new();
+
+    // Budgets, rate limits and idempotency keys: only critical when the
+    // deployment actually shares a snapshot.
+    push_check(
+        &mut checks,
+        &mut failed,
+        "state",
+        state.shared_state.is_shared(),
+        verbose,
+        state.shared_state.probe(),
+    );
+    // Audit file: critical only when a durable trail was asked for.
+    push_check(
+        &mut checks,
+        &mut failed,
+        "audit",
+        state.audit_trail.is_durable(),
+        verbose,
+        state.audit_trail.probe(),
+    );
+    checks.insert(
+        "upstream".into(),
+        json!(if state.upstream.is_some() {
+            "configured"
+        } else {
+            "absent"
+        }),
+    );
+
+    let (status, code) = if !state.readiness.is_ready() {
+        ("draining", StatusCode::SERVICE_UNAVAILABLE)
+    } else if failed.is_empty() {
+        ("ready", StatusCode::OK)
+    } else {
+        ("degraded", StatusCode::SERVICE_UNAVAILABLE)
+    };
+    (
+        code,
+        Json(json!({"status": status, "checks": checks, "failed": failed})),
+    )
+        .into_response()
 }
 
 /// Build identity of the running process.
@@ -1808,6 +1886,114 @@ mod tests {
             serde_json::from_slice::<JsonValue>(&body).unwrap()["status"],
             "draining"
         );
+    }
+
+    #[tokio::test]
+    async fn readyz_reports_dependency_checks() {
+        let app = test_router();
+        let response = app.oneshot(get_req("/readyz")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "ready");
+        assert_eq!(json["checks"]["state"], "ok");
+        assert_eq!(json["checks"]["audit"], "ok");
+        assert_eq!(json["checks"]["upstream"], "absent");
+        assert!(json["failed"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn readyz_degrades_when_the_shared_snapshot_is_corrupt() {
+        let root = std::env::temp_dir().join(format!("limen-ready-state-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("state.json");
+        std::fs::write(
+            &path,
+            serde_json::to_string(&crate::state::StateData::default()).unwrap(),
+        )
+        .unwrap();
+
+        let mut config = GatewayConfig::default();
+        config.state.shared_path = Some(path.display().to_string());
+        config.security.require_auth = true;
+        config.security.principals = vec![crate::config::PrincipalCredential {
+            principal: "human:ops".into(),
+            token: "ops-token".into(),
+            previous_tokens: vec![],
+            scopes: vec!["*".into()],
+            role: "operator".into(),
+        }];
+        let app = router_with(config);
+
+        // Corrupt the snapshot behind the gateway's back, the way a truncated
+        // write or an unmounted volume would.
+        std::fs::write(&path, "{not json").unwrap();
+
+        let response = app.clone().oneshot(get_req("/readyz")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "degraded");
+        assert_eq!(json["failed"], json!(["state"]));
+        // Anonymous probes get a verdict, not a filesystem path.
+        assert_eq!(json["checks"]["state"], "failed");
+
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/readyz")
+                    .header("authorization", "Bearer ops-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["checks"]["state"]["state"], "failed");
+        assert!(
+            json["checks"]["state"]["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("invalid shared state")),
+            "operator should see why: {json}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn readyz_degrades_when_the_audit_directory_disappears() {
+        let root = std::env::temp_dir().join(format!("limen-ready-audit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("audit.jsonl");
+
+        let config = GatewayConfig {
+            audit_log_path: Some(path.display().to_string()),
+            ..GatewayConfig::default()
+        };
+        let app = router_with(config);
+
+        // A volume that is unmounted under a running process looks exactly like
+        // this: the directory the trail lives in stops existing.
+        std::fs::remove_dir_all(&root).unwrap();
+
+        let response = app.oneshot(get_req("/readyz")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["status"], "degraded");
+        assert_eq!(json["checks"]["audit"], "failed");
+        assert_eq!(json["checks"]["state"], "ok");
     }
 
     #[tokio::test]

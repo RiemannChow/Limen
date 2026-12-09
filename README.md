@@ -179,6 +179,15 @@ Two runtime concerns that are invisible until they hurt: traffic crossing the ne
 
 That ordering is the point: `/healthz` says "the process is alive", `/readyz` says "send me traffic". Conflating them is what turns a rolling restart into a burst of client errors.
 
+**Readiness checks dependencies, not just the drain flag.** A replica that cannot write its audit trail or reach its shared snapshot is alive and useless: it will accept traffic, decide, and lose the record of why. `/readyz` therefore reports three states — `ready`, `draining`, `degraded` — and `503`s the last one:
+
+```bash
+curl -s http://127.0.0.1:8080/readyz | jq
+# {"status":"ready","checks":{"state":"ok","audit":"ok","upstream":"configured"},"failed":[]}
+```
+
+`state` is critical only when `state.shared_path` is set, `audit` only when `audit_log_path` is set. The probe takes the state write lock and re-reads the snapshot, so a truncated file, a stale lock or an unmounted volume is caught before the next request silently resets budgets against an empty snapshot. Failure detail is withheld from anonymous callers — the path is in the error — and shown when an operator credential is presented.
+
 ```bash
 export LIMEN_LISTEN=0.0.0.0:8443
 export LIMEN_TLS_CERT=/etc/limen/cert.pem
