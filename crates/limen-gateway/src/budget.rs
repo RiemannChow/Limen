@@ -1,10 +1,11 @@
 //! Per-agent budgets for token spend and estimated cost.
 
+use crate::state::SharedState;
 use crate::tenant::scoped_key;
 use limen_core::{LimenError, Result};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Debug, Clone, serde::Deserialize, Serialize)]
 pub struct AgentBudget {
@@ -12,23 +13,30 @@ pub struct AgentBudget {
     pub max_cost_usd: f64,
 }
 
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BudgetState {
     pub tokens: u64,
     pub cost_usd: f64,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub struct BudgetLedger {
     limits: BTreeMap<String, AgentBudget>,
-    used: Mutex<BTreeMap<String, BudgetState>>,
+    used: Arc<Mutex<BTreeMap<String, BudgetState>>>,
+    shared: Option<SharedState>,
 }
 
 impl BudgetLedger {
+    #[cfg(test)]
     pub fn new(limits: BTreeMap<String, AgentBudget>) -> Self {
+        Self::with_shared(limits, None)
+    }
+
+    pub fn with_shared(limits: BTreeMap<String, AgentBudget>, shared: Option<SharedState>) -> Self {
         Self {
             limits,
-            used: Mutex::new(BTreeMap::new()),
+            used: Arc::new(Mutex::new(BTreeMap::new())),
+            shared,
         }
     }
 
@@ -40,6 +48,15 @@ impl BudgetLedger {
             Some(limit) => limit,
             None => return Ok(()),
         };
+        if let Some(shared) = &self.shared {
+            return shared.check_budget(
+                &key,
+                tokens,
+                cost_usd,
+                limit.max_tokens,
+                limit.max_cost_usd,
+            );
+        }
         let used = self.snapshot_one(&key);
         let next_tokens = used.tokens.saturating_add(tokens);
         let next_cost = used.cost_usd + cost_usd;
@@ -55,6 +72,10 @@ impl BudgetLedger {
     pub fn charge_for(&self, tenant: &str, agent: &str, tokens: u64, cost_usd: f64) {
         let key = scoped_key(tenant, agent);
         if !self.limits.contains_key(&key) && !self.limits.contains_key(agent) {
+            return;
+        }
+        if let Some(shared) = &self.shared {
+            shared.charge_budget(&key, tokens, cost_usd);
             return;
         }
         if let Ok(mut used) = self.used.lock() {
@@ -73,6 +94,9 @@ impl BudgetLedger {
     }
 
     pub fn snapshot(&self) -> BTreeMap<String, BudgetState> {
+        if let Some(shared) = &self.shared {
+            return shared.budget_snapshot();
+        }
         self.used
             .lock()
             .ok()
@@ -122,6 +146,37 @@ mod tests {
         )]));
         assert!(ledger.check_for("default", "spender", 10, 0.6).is_err());
         assert!(ledger.snapshot().is_empty());
+    }
+
+    #[test]
+    fn shared_ledger_authorizes_every_replica() {
+        use crate::state::{SharedState, StateConfig};
+
+        let path =
+            std::env::temp_dir().join(format!("limen-budget-shared-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let config = StateConfig {
+            replicas: 2,
+            shared_path: Some(path.to_string_lossy().to_string()),
+            lock_timeout_ms: 1_000,
+        };
+        let shared = SharedState::new(&config).unwrap();
+        let limits = BTreeMap::from([(
+            "planner".to_string(),
+            AgentBudget {
+                max_tokens: 100,
+                max_cost_usd: 1.0,
+            },
+        )]);
+        let first = BudgetLedger::with_shared(limits.clone(), Some(shared.clone()));
+        let second = BudgetLedger::with_shared(limits, Some(shared));
+        assert!(first.check_for("default", "planner", 60, 0.2).is_ok());
+        first.charge_for("default", "planner", 60, 0.2);
+        assert!(second.check_for("default", "planner", 60, 0.2).is_err());
+        assert_eq!(second.snapshot()["default::planner"].tokens, 60);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
     }
 
     #[test]

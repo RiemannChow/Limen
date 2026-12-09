@@ -19,6 +19,7 @@ use std::path::Path;
 use crate::admission::AdmissionConfig;
 use crate::budget::AgentBudget;
 use crate::security::DEFAULT_PUBLIC_PATHS;
+use crate::state::StateConfig;
 use crate::tenant::TenantConfig;
 use crate::upstream::UpstreamConfig;
 
@@ -260,6 +261,9 @@ pub struct GatewayConfig {
     pub runtime: RuntimeConfig,
     #[serde(default)]
     pub tenants: TenantConfig,
+    /// Replication and shared-state settings.
+    #[serde(default)]
+    pub state: StateConfig,
 }
 
 fn default_cache_capacity() -> u64 {
@@ -305,6 +309,7 @@ impl Default for GatewayConfig {
             tls: None,
             runtime: RuntimeConfig::default(),
             tenants: TenantConfig::default(),
+            state: StateConfig::default(),
         }
     }
 }
@@ -363,6 +368,8 @@ impl GatewayConfig {
     /// | `LIMEN_TLS_CERT` | `tls.cert_path` |
     /// | `LIMEN_TLS_KEY` | `tls.key_path` |
     /// | `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
+    /// | `LIMEN_REPLICAS` | `state.replicas` |
+    /// | `LIMEN_SHARED_STATE_PATH` | `state.shared_path` |
     pub fn apply_env_from<F>(&mut self, lookup: F) -> Result<()>
     where
         F: Fn(&str) -> Option<String>,
@@ -429,6 +436,12 @@ impl GatewayConfig {
         if let Some(value) = get("LIMEN_DRAIN_GRACE_MS") {
             self.runtime.drain_grace_ms = parse_u64("LIMEN_DRAIN_GRACE_MS", &value)?;
         }
+        if let Some(value) = get("LIMEN_REPLICAS") {
+            self.state.replicas = parse_usize("LIMEN_REPLICAS", &value)?;
+        }
+        if let Some(value) = get("LIMEN_SHARED_STATE_PATH") {
+            self.state.shared_path = if value.is_empty() { None } else { Some(value) };
+        }
         // TLS needs both halves; a lone path is a configuration error, not a
         // silent fallback to plaintext.
         match (get("LIMEN_TLS_CERT"), get("LIMEN_TLS_KEY")) {
@@ -468,6 +481,21 @@ impl GatewayConfig {
         }
         if self.top_k == 0 {
             return Err(LimenError::InvalidInput("top_k must be > 0".into()));
+        }
+        if self.state.replicas == 0 {
+            return Err(LimenError::InvalidInput(
+                "state.replicas must be > 0".into(),
+            ));
+        }
+        if self.state.replicas > 1 && self.state.shared_path.is_none() {
+            return Err(LimenError::InvalidInput(
+                "state.replicas > 1 requires state.shared_path on a shared filesystem".into(),
+            ));
+        }
+        if self.state.replicas > 1 && self.audit_log_path.is_none() {
+            return Err(LimenError::InvalidInput(
+                "state.replicas > 1 requires audit_log_path on shared storage".into(),
+            ));
         }
         if self.audit_log_capacity == 0 {
             return Err(LimenError::InvalidInput(
@@ -838,6 +866,52 @@ mod tests {
 
         config.golden_gate.as_mut().unwrap().min_pass_rate = 1.0;
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn multiple_replicas_require_shared_state_and_shared_audit() {
+        let config = GatewayConfig {
+            state: StateConfig {
+                replicas: 2,
+                ..StateConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("shared_path"), "{error}");
+
+        let mut config = GatewayConfig {
+            state: StateConfig {
+                replicas: 2,
+                shared_path: Some("/var/lib/limen/state.json".into()),
+                ..StateConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("audit_log_path"), "{error}");
+
+        config.audit_log_path = Some("/var/log/limen/audit.jsonl".into());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn replicated_state_can_be_configured_from_the_environment() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_env_from(|key| match key {
+                "LIMEN_REPLICAS" => Some("3".into()),
+                "LIMEN_SHARED_STATE_PATH" => Some("/shared/state.json".into()),
+                _ => None,
+            })
+            .unwrap();
+        config.audit_log_path = Some("/shared/audit.jsonl".into());
+        config.validate().unwrap();
+        assert_eq!(config.state.replicas, 3);
+        assert_eq!(
+            config.state.shared_path.as_deref(),
+            Some("/shared/state.json")
+        );
     }
 
     #[test]

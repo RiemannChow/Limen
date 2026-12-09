@@ -40,11 +40,13 @@ pub struct Gateway {
     pub security: Arc<SecurityPolicy>,
     pub audit_trail: Arc<AuditTrail>,
     pub readiness: Arc<Readiness>,
+    pub shared_state: crate::state::SharedState,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
     pub policy_version: String,
     pub policy_digest: String,
     pub graph_digest: String,
+    pub replicas: usize,
     pub top_k: usize,
     bus_capacity: usize,
 }
@@ -111,7 +113,11 @@ impl Gateway {
             None => Arc::new(Bus::new()),
         };
         let traces = Arc::new(TraceService::new(config.trace_capacity));
-        let budgets = Arc::new(BudgetLedger::new(config.budgets.clone()));
+        let shared_state = crate::state::SharedState::new(&config.state)?;
+        let budgets = Arc::new(BudgetLedger::with_shared(
+            config.budgets.clone(),
+            Some(shared_state.clone()),
+        ));
         Ok(Self {
             audit,
             router,
@@ -137,16 +143,21 @@ impl Gateway {
             )),
             allow_dev_signing: config.identity.allow_dev_signing,
             tenants: Arc::new(TenantRegistry::new(&config.tenants)),
-            security: Arc::new(SecurityPolicy::new(&config.security)),
+            security: Arc::new(SecurityPolicy::with_shared(
+                &config.security,
+                Some(shared_state.clone()),
+            )),
             audit_trail: Arc::new(AuditTrail::new(
                 config.audit_log_path.as_deref(),
                 config.audit_log_capacity,
             )?),
             readiness: Arc::new(Readiness::new()),
+            shared_state,
             upstream,
             policy_version: policy.version.clone(),
             policy_digest: policy.digest(),
             graph_digest: graph.digest(),
+            replicas: config.state.replicas,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
         })
@@ -355,6 +366,23 @@ impl Gateway {
             .labels
             .get("idempotency_key")
             .map(|value| value.as_str());
+        if let Some(key) = idempotency_key {
+            if self.shared_state.is_shared()
+                && !key.is_empty()
+                && !self.shared_state.insert_idempotency_key(key)
+            {
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason: format!("duplicate idempotency key `{key}`"),
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"admission": "duplicate_idempotency_key", "tenant": &tenant}),
+                    upstream: None,
+                });
+            }
+        }
         let (admission, _permit) = self.admission.admit(
             &scoped_key(&tenant, &request.agent_id),
             idempotency_key,
@@ -959,9 +987,11 @@ mod tests {
         let gateway = Gateway::new(&config).unwrap();
         let response = gateway.invoke(signed).unwrap();
         assert_eq!(response.decision, "deny");
-        assert!(response
-            .reason
-            .contains("budget exceeded for agent `agent:worker`"));
+        assert!(
+            response.reason.contains("budget exceeded"),
+            "{}",
+            response.reason
+        );
 
         config.budgets.clear();
         let gateway = Gateway::new(&config).unwrap();

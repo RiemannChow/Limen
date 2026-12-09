@@ -95,6 +95,7 @@ pub struct SecurityPolicy {
     tokens: Vec<String>,
     credentials: Vec<Credential>,
     limiter: Option<RateLimiter>,
+    shared: Option<crate::state::SharedState>,
 }
 
 #[derive(Debug, Clone)]
@@ -128,7 +129,12 @@ impl Credential {
 }
 
 impl SecurityPolicy {
+    #[cfg(test)]
     pub fn new(config: &SecurityConfig) -> Self {
+        Self::with_shared(config, None)
+    }
+
+    pub fn with_shared(config: &SecurityConfig, shared: Option<crate::state::SharedState>) -> Self {
         let tokens = config
             .tokens
             .iter()
@@ -159,6 +165,7 @@ impl SecurityPolicy {
             tokens,
             credentials,
             limiter,
+            shared,
         }
     }
 
@@ -219,10 +226,22 @@ impl SecurityPolicy {
 
     /// Consume one unit of rate budget. Always true when no limit is set.
     pub fn try_acquire(&self) -> bool {
-        match &self.limiter {
-            Some(limiter) => limiter.try_acquire(),
-            None => true,
+        let per_second = self.rate_limit_rps();
+        if per_second == 0 {
+            return true;
         }
+        if let Some(shared) = &self.shared {
+            let burst = self
+                .limiter
+                .as_ref()
+                .map(|limiter| limiter.burst as u32)
+                .unwrap_or(per_second);
+            return shared.try_rate("global", per_second, burst);
+        }
+        self.limiter
+            .as_ref()
+            .map(|limiter| limiter.try_acquire())
+            .unwrap_or(true)
     }
 }
 

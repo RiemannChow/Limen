@@ -331,6 +331,7 @@ fn protected_routes() -> Router<Shared> {
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/tenants", get(tenant_stats))
         .route("/v1/agents", get(agent_fleet))
+        .route("/v1/state", get(state_status))
         .route("/v1/identity/config", get(identity_config))
         .route("/v1/identity/verify", post(identity_verify))
         .route("/v1/identity/agent-cards", post(identity_sign))
@@ -426,6 +427,14 @@ async fn admission_stats(State(state): State<Shared>) -> Json<AdmissionStats> {
 
 async fn agent_fleet(State(state): State<Shared>) -> Json<AgentFleet> {
     Json(fleet_snapshot(&state))
+}
+
+async fn state_status(State(state): State<Shared>) -> Json<JsonValue> {
+    let mut status = state.shared_state.status();
+    if let Value::Object(map) = &mut status {
+        map.insert("replicas".into(), json!(state.replicas));
+    }
+    Json(status)
 }
 
 async fn tenant_stats(State(state): State<Shared>) -> Json<JsonValue> {
@@ -1189,6 +1198,37 @@ mod tests {
             .unwrap();
         let text = String::from_utf8(body.to_vec()).unwrap();
         assert!(text.contains("route=\"/v1/usage\",status=\"4xx\",le=\"+Inf\"} 1"));
+    }
+
+    #[tokio::test]
+    async fn state_endpoint_reports_the_shared_backend() {
+        let path =
+            std::env::temp_dir().join(format!("limen-state-endpoint-{}.json", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let audit_path =
+            std::env::temp_dir().join(format!("limen-state-audit-{}.jsonl", std::process::id()));
+        let config = GatewayConfig {
+            state: crate::state::StateConfig {
+                replicas: 2,
+                shared_path: Some(path.to_string_lossy().to_string()),
+                lock_timeout_ms: 1_000,
+            },
+            audit_log_path: Some(audit_path.to_string_lossy().to_string()),
+            ..GatewayConfig::default()
+        };
+        let app = router_with(config);
+        let response = app.oneshot(get_req("/v1/state")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["backend"], "shared-file");
+        assert_eq!(json["replicas"], 2);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("lock"));
+        let _ = std::fs::remove_file(&audit_path);
     }
 
     #[tokio::test]
