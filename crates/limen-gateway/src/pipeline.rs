@@ -13,7 +13,7 @@ use crate::tenant::{scoped_key, TenantRegistry};
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
 use limen_audit::{AuditEngine, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
-use limen_cache::{CacheStore, KvCompatibility, KvRegistry, Router, RoutingRequest};
+use limen_cache::{CacheStore, KvCompatibility, KvRegistry, ModelSpec, Router, RoutingRequest};
 use limen_core::{
     now_ms, short_hash, AgentRequest, GatewayResponse, IdentityAuthority, Json, LimenModule,
     Result, RouteDecision, ToolCall,
@@ -49,6 +49,9 @@ pub struct Gateway {
     pub replicas: usize,
     pub audit_log_reads: bool,
     pub top_k: usize,
+    models: Vec<ModelSpec>,
+    cost_alert_pct: f64,
+    cost_alert_min_usd: f64,
     bus_capacity: usize,
 }
 
@@ -88,7 +91,7 @@ impl Gateway {
                 prefix_affinity: true,
             })?;
         }
-        let router = Arc::new(Router::with_registry(models, cache, kv.clone()));
+        let router = Arc::new(Router::with_registry(models.clone(), cache, kv.clone()));
         let registry = Arc::new(ToolRegistry::new());
         registry.register_meta_tools()?;
 
@@ -162,6 +165,9 @@ impl Gateway {
             replicas: config.state.replicas,
             audit_log_reads: config.audit.log_reads,
             top_k: config.top_k,
+            models,
+            cost_alert_pct: config.cost_alert_pct,
+            cost_alert_min_usd: config.cost_alert_min_usd,
             bus_capacity: config.bus_capacity,
         })
     }
@@ -229,6 +235,56 @@ impl Gateway {
         self.invoke_with_principal(request, None)
     }
 
+    fn model_spec(&self, model_id: &str) -> Option<&ModelSpec> {
+        self.models.iter().find(|model| model.id == model_id)
+    }
+
+    /// Hard request deadline. `deadline_ms == 0` means no deadline; anything
+    /// else is measured from the moment the turn entered the gateway.
+    fn deadline_expired(&self, started: u128, deadline_ms: u64) -> bool {
+        deadline_ms > 0 && now_ms().saturating_sub(started) >= u128::from(deadline_ms)
+    }
+
+    fn deadline_denial(
+        &self,
+        trace_id: &str,
+        request: &AgentRequest,
+        started: u128,
+        tenant: &str,
+    ) -> Option<GatewayResponse> {
+        if !self.deadline_expired(started, request.deadline_ms) {
+            return None;
+        }
+        self.metrics.bump_deadline_exceeded();
+        let elapsed = now_ms().saturating_sub(started);
+        let reason = format!(
+            "request deadline exceeded: {}ms elapsed of {}ms budget",
+            elapsed, request.deadline_ms
+        );
+        self.traces.record(
+            self.span(trace_id, request, "deadline", SpanKind::Gateway, started)
+                .status(SpanStatus::Denied)
+                .with_message(reason.as_str())
+                .finish(started),
+        );
+        Some(GatewayResponse {
+            trace_id: trace_id.to_string(),
+            task_id: String::new(),
+            decision: "deny".into(),
+            reason,
+            active_tools: Vec::new(),
+            route: None,
+            audit: json!({
+                "deadline": {
+                    "budget_ms": request.deadline_ms,
+                    "elapsed_ms": elapsed,
+                },
+                "tenant": tenant,
+            }),
+            upstream: None,
+        })
+    }
+
     /// Invoke with a resolved HTTP principal. Tools and models are authorized
     /// against the credential's scopes, and the request is bound to the
     /// authenticated principal instead of a caller-supplied agent id.
@@ -259,6 +315,7 @@ impl Gateway {
                 "tenant": response.audit.get("tenant").cloned().unwrap_or(Json::Null),
                 "decision": &response.decision,
                 "reason": &response.reason,
+                "usage": response.audit.get("usage").cloned().unwrap_or(Json::Null),
                 "tools": tools,
                 "policy_version": &self.policy_version,
                 "policy_digest": &self.policy_digest,
@@ -365,6 +422,9 @@ impl Gateway {
         };
         request.labels.insert("tenant".into(), tenant.clone());
         self.metrics.record_tenant(&tenant);
+        if let Some(response) = self.deadline_denial(&trace_id, &request, started, &tenant) {
+            return Ok(response);
+        }
         let idempotency_key = request
             .labels
             .get("idempotency_key")
@@ -609,13 +669,6 @@ impl Gateway {
                 Metrics::bump(&self.metrics.cache_reuse);
             }
             let cost_usd = decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
-            self.metrics.record_usage(
-                &decision.model_id,
-                request.input_tokens,
-                request.expected_output_tokens,
-                decision.cached_tokens,
-                cost_usd,
-            );
             let mut span = self.span(&trace_id, &request, "route", SpanKind::Route, started);
             span.model = Some(decision.model_id.clone());
             span.cost_usd = cost_usd;
@@ -678,9 +731,14 @@ impl Gateway {
             }
         }
 
+        if let Some(response) = self.deadline_denial(&trace_id, &request, started, &tenant) {
+            return Ok(response);
+        }
+
         // Optional upstream proxying. Fail closed when a configured provider
         // cannot serve the turn; the control-plane decision is not enough on
         // its own once an upstream is registered.
+        let mut usage_settlement = Json::Null;
         let upstream_response = match (&self.upstream, &route) {
             (Some(upstream), Some(decision)) => {
                 let user_intent = if request.intent.trim().is_empty() {
@@ -698,27 +756,146 @@ impl Gateway {
                     temperature: None,
                     max_tokens: Some(request.expected_output_tokens),
                 };
-                match upstream.chat(call) {
+                let remaining = if request.deadline_ms == 0 {
+                    None
+                } else {
+                    Some(
+                        request
+                            .deadline_ms
+                            .saturating_sub(now_ms().saturating_sub(started) as u64),
+                    )
+                };
+                match upstream.chat_with_deadline(call, remaining) {
                     Ok(response) => {
                         let value = serde_json::to_value(&response)?;
-                        self.metrics.record_real_usage(
-                            response.usage.prompt_tokens,
-                            response.usage.completion_tokens,
-                            response.usage.cached_tokens,
-                        );
-                        if let Some(decision) = &route {
-                            let cost = decision.estimated_input_cost_usd
-                                + decision.estimated_output_cost_usd;
-                            self.budgets.charge_for(
-                                &tenant,
-                                &request.agent_id,
-                                response
-                                    .usage
-                                    .prompt_tokens
-                                    .saturating_add(response.usage.completion_tokens),
-                                cost,
+                        let estimated_cost =
+                            decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+                        let reported = response.usage.prompt_tokens > 0
+                            || response.usage.completion_tokens > 0;
+                        let (prompt_tokens, completion_tokens, cached_tokens, source) = if reported
+                        {
+                            (
+                                response.usage.prompt_tokens,
+                                response.usage.completion_tokens,
+                                response.usage.cached_tokens,
+                                "upstream",
+                            )
+                        } else {
+                            (
+                                request.input_tokens,
+                                request.expected_output_tokens,
+                                decision.cached_tokens,
+                                "declared_fallback",
+                            )
+                        };
+                        let actual_cost = self
+                            .model_spec(&decision.model_id)
+                            .map(|model| {
+                                model.input_cost(prompt_tokens.saturating_sub(cached_tokens))
+                                    + model.output_cost(completion_tokens)
+                            })
+                            .unwrap_or(estimated_cost);
+                        if reported {
+                            self.metrics.record_settled_usage(
+                                &decision.model_id,
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                actual_cost,
+                            );
+                        } else {
+                            self.metrics.record_usage(
+                                &decision.model_id,
+                                prompt_tokens,
+                                completion_tokens,
+                                cached_tokens,
+                                estimated_cost,
                             );
                         }
+                        let billable =
+                            prompt_tokens.saturating_sub(cached_tokens) + completion_tokens;
+                        if self
+                            .budgets
+                            .check_for(&tenant, &request.agent_id, billable, actual_cost)
+                            .is_err()
+                        {
+                            self.metrics.bump_budget_overrun();
+                            self.audit_trail.record_change(
+                                json!({"principal": &request.agent_id, "authenticated": principal.is_some()}),
+                                "budget.overrun",
+                                &request.agent_id,
+                                None,
+                                json!({
+                                    "tenant": &tenant,
+                                    "trace_id": &trace_id,
+                                    "actual_cost_usd": actual_cost,
+                                    "tokens": billable,
+                                }),
+                            );
+                        }
+                        self.budgets
+                            .charge_for(&tenant, &request.agent_id, billable, actual_cost);
+
+                        let delta = (actual_cost - estimated_cost).abs();
+                        let divergence_pct = if estimated_cost > 0.0 {
+                            delta / estimated_cost * 100.0
+                        } else if actual_cost > 0.0 {
+                            100.0
+                        } else {
+                            0.0
+                        };
+                        if actual_cost.max(estimated_cost) >= self.cost_alert_min_usd
+                            && divergence_pct > self.cost_alert_pct
+                        {
+                            self.metrics
+                                .record_cost_divergence(estimated_cost, actual_cost);
+                            crate::logging::warn(
+                                "cost.divergence",
+                                json!({
+                                    "model": &decision.model_id,
+                                    "trace_id": &trace_id,
+                                    "estimated_cost_usd": estimated_cost,
+                                    "actual_cost_usd": actual_cost,
+                                    "divergence_pct": divergence_pct,
+                                }),
+                            );
+                            self.audit_trail.record_change(
+                                json!({"principal": &request.agent_id, "authenticated": principal.is_some()}),
+                                "cost.divergence",
+                                &decision.model_id,
+                                None,
+                                json!({
+                                    "tenant": &tenant,
+                                    "trace_id": &trace_id,
+                                    "estimated_cost_usd": estimated_cost,
+                                    "actual_cost_usd": actual_cost,
+                                    "divergence_pct": divergence_pct,
+                                    "prompt_tokens": prompt_tokens,
+                                    "completion_tokens": completion_tokens,
+                                }),
+                            );
+                        }
+                        usage_settlement = json!({
+                            "source": source,
+                            "prompt_tokens": prompt_tokens,
+                            "completion_tokens": completion_tokens,
+                            "cached_tokens": cached_tokens,
+                            "estimated_cost_usd": estimated_cost,
+                            "actual_cost_usd": actual_cost,
+                            "divergence_pct": divergence_pct,
+                        });
+                        self.traces.record(
+                            self.span(
+                                &trace_id,
+                                &request,
+                                "usage.settle",
+                                SpanKind::Gateway,
+                                started,
+                            )
+                            .with_attribute("source", source)
+                            .with_attribute("model", decision.model_id.as_str())
+                            .finish(started),
+                        );
                         self.traces.record(
                             self.span(
                                 &trace_id,
@@ -745,12 +922,77 @@ impl Gateway {
                             .with_message(error.to_string().as_str())
                             .finish(started),
                         );
+                        // A transport timeout caused by the request deadline is
+                        // a deadline outcome, not an opaque upstream failure.
+                        if let Some(response) =
+                            self.deadline_denial(&trace_id, &request, started, &tenant)
+                        {
+                            return Ok(response);
+                        }
                         return Err(error);
                     }
                 }
             }
             _ => None,
         };
+
+        // Without an upstream there is nothing to settle against, so the
+        // declared counts remain the only available truth and are labelled as
+        // estimated rather than silently presented as measured usage.
+        if upstream_response.is_none() {
+            if let Some(decision) = &route {
+                let estimated_cost =
+                    decision.estimated_input_cost_usd + decision.estimated_output_cost_usd;
+                self.metrics.record_usage(
+                    &decision.model_id,
+                    request.input_tokens,
+                    request.expected_output_tokens,
+                    decision.cached_tokens,
+                    estimated_cost,
+                );
+                usage_settlement = json!({
+                    "source": "declared",
+                    "prompt_tokens": request.input_tokens,
+                    "completion_tokens": request.expected_output_tokens,
+                    "cached_tokens": decision.cached_tokens,
+                    "estimated_cost_usd": estimated_cost,
+                    "actual_cost_usd": Json::Null,
+                    "divergence_pct": Json::Null,
+                });
+            }
+        }
+
+        if self.deadline_expired(started, request.deadline_ms) {
+            self.metrics.bump_deadline_exceeded();
+            let elapsed = now_ms().saturating_sub(started);
+            let reason = format!(
+                "request deadline exceeded after upstream call: {}ms elapsed of {}ms budget",
+                elapsed, request.deadline_ms
+            );
+            self.traces.record(
+                self.span(&trace_id, &request, "deadline", SpanKind::Gateway, started)
+                    .status(SpanStatus::Denied)
+                    .with_message(reason.as_str())
+                    .finish(started),
+            );
+            return Ok(GatewayResponse {
+                trace_id,
+                task_id: String::new(),
+                decision: "deny".into(),
+                reason,
+                active_tools,
+                route,
+                audit: json!({
+                    "deadline": {
+                        "budget_ms": request.deadline_ms,
+                        "elapsed_ms": elapsed,
+                    },
+                    "usage": usage_settlement,
+                    "tenant": &tenant,
+                }),
+                upstream: upstream_response,
+            });
+        }
 
         // A2A delegation into the durable channel.
         let task_id = format!(
@@ -817,7 +1059,8 @@ impl Gateway {
                 "verdicts": verdicts,
                 "admission": &admission, "tenant": &tenant,
                 "backpressure": backpressure,
-                "identity": verified_identity
+                "identity": verified_identity,
+                "usage": usage_settlement,
             }),
             upstream: upstream_response,
         })
@@ -1177,9 +1420,93 @@ mod tests {
         let response = gateway.invoke(request(vec![], "weather")).unwrap();
         assert!(response.upstream.is_some());
         let usage = gateway.metrics.usage_snapshot();
+        // Provider usage replaces the caller's declared 2048/256 instead of
+        // being added on top of it.
+        assert_eq!(usage.input_tokens, 777);
+        assert_eq!(usage.output_tokens, 33);
         assert_eq!(usage.real_prompt_tokens, 777);
         assert_eq!(usage.real_completion_tokens, 33);
         assert_eq!(usage.real_cached_tokens, 11);
         assert_eq!(usage.real_total_tokens, 810);
+        assert_eq!(usage.requests_with_usage, 1);
+        assert!(usage.settled_cost_usd > 0.0);
+        assert_eq!(response.audit["usage"]["source"], "upstream");
+    }
+
+    #[test]
+    fn cost_divergence_is_alerted_and_audited() {
+        let upstream = Arc::new(MockUpstream {
+            response: UpstreamResponse {
+                id: "mock-cost".into(),
+                model: "mock-model".into(),
+                content: "ok".into(),
+                usage: Usage {
+                    prompt_tokens: 1_000_000,
+                    completion_tokens: 500_000,
+                    total_tokens: 1_500_000,
+                    cached_tokens: 0,
+                },
+                finish_reason: Some("stop".into()),
+            },
+            stream_frames: Vec::new(),
+        });
+        let gateway = Gateway::with_upstream(&GatewayConfig::default(), Some(upstream)).unwrap();
+        let response = gateway.invoke(request(vec![], "weather")).unwrap();
+        let usage = gateway.metrics.usage_snapshot();
+        assert_eq!(usage.cost_divergences, 1);
+        assert!(usage.cost_divergence_usd > 0.1);
+        let changes = gateway.audit_trail.recent_where("change", 20);
+        assert!(
+            changes
+                .iter()
+                .any(|entry| entry["action"] == "cost.divergence"),
+            "{changes:?}"
+        );
+        assert!(response.audit["usage"]["divergence_pct"].as_f64().unwrap() > 25.0);
+    }
+
+    struct SlowUpstream;
+
+    impl Upstream for SlowUpstream {
+        fn name(&self) -> &'static str {
+            "slow"
+        }
+
+        fn chat(&self, _request: UpstreamRequest) -> Result<UpstreamResponse> {
+            std::thread::sleep(std::time::Duration::from_millis(30));
+            Ok(UpstreamResponse {
+                id: "slow-1".into(),
+                model: "gpt-4o-mini".into(),
+                content: "late".into(),
+                usage: Usage {
+                    prompt_tokens: 100,
+                    completion_tokens: 10,
+                    total_tokens: 110,
+                    cached_tokens: 0,
+                },
+                finish_reason: Some("stop".into()),
+            })
+        }
+    }
+
+    #[test]
+    fn a_late_upstream_response_is_denied_by_the_request_deadline() {
+        let gateway =
+            Gateway::with_upstream(&GatewayConfig::default(), Some(Arc::new(SlowUpstream)))
+                .unwrap();
+        let mut late = request(vec![], "weather");
+        late.deadline_ms = 5;
+        let response = gateway.invoke(late).unwrap();
+        assert_eq!(response.decision, "deny");
+        assert!(
+            response.reason.contains("deadline exceeded"),
+            "{}",
+            response.reason
+        );
+        assert_eq!(gateway.metrics.usage_snapshot().deadline_exceeded, 1);
+        // The provider still served the turn, so its cost must be settled and
+        // visible even though the caller received a timeout.
+        assert_eq!(response.audit["usage"]["source"], "upstream");
+        assert!(response.upstream.is_some());
     }
 }

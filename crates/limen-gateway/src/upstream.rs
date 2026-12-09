@@ -123,6 +123,18 @@ pub trait Upstream: Send + Sync {
     fn name(&self) -> &'static str;
     fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse>;
 
+    /// Chat with the request-level deadline applied. Adapters that can bound
+    /// their transport override this; the default keeps in-process adapters
+    /// working without a timeout knob.
+    fn chat_with_deadline(
+        &self,
+        request: UpstreamRequest,
+        deadline_ms: Option<u64>,
+    ) -> Result<UpstreamResponse> {
+        let _ = deadline_ms;
+        self.chat(request)
+    }
+
     /// Yield raw SSE `data:` payloads. Adapters that cannot stream return an
     /// error so the gateway can fail closed instead of silently degrading.
     fn stream(
@@ -183,12 +195,21 @@ impl HttpUpstream {
     }
 }
 
-impl Upstream for HttpUpstream {
-    fn name(&self) -> &'static str {
-        "openai-compatible-http"
+impl HttpUpstream {
+    /// Effective transport timeout: the request deadline can only tighten the
+    /// configured timeout, never extend it.
+    fn bounded_timeout_ms(&self, deadline_ms: Option<u64>) -> u64 {
+        deadline_ms
+            .map(|deadline| deadline.min(self.config.timeout_ms))
+            .unwrap_or(self.config.timeout_ms)
     }
 
-    fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse> {
+    fn chat_bounded(&self, request: UpstreamRequest, timeout_ms: u64) -> Result<UpstreamResponse> {
+        if timeout_ms == 0 {
+            return Err(LimenError::Capacity(
+                "request deadline exceeded before upstream call".into(),
+            ));
+        }
         self.breaker.before_call()?;
         let mut last_error = String::from("no attempt made");
         let auth = self
@@ -196,10 +217,20 @@ impl Upstream for HttpUpstream {
             .api_key
             .as_ref()
             .map(|key| format!("Bearer {key}"));
+        let started = std::time::Instant::now();
+        let budget = Duration::from_millis(timeout_ms);
 
-        for attempt in 0..=self.config.max_retries {
-            let mut call = ureq::post(&self.config.endpoint)
-                .timeout(Duration::from_millis(self.config.timeout_ms));
+        for _attempt in 0..=self.config.max_retries {
+            let elapsed = started.elapsed();
+            let Some(remaining) = budget.checked_sub(elapsed) else {
+                last_error = "request deadline exceeded".into();
+                break;
+            };
+            if remaining.is_zero() {
+                last_error = "request deadline exceeded".into();
+                break;
+            }
+            let mut call = ureq::post(&self.config.endpoint).timeout(remaining);
             if let Some(header) = &auth {
                 call = call.set("Authorization", header);
             }
@@ -221,7 +252,6 @@ impl Upstream for HttpUpstream {
                     last_error = error.to_string();
                 }
             }
-            let _ = attempt;
         }
 
         self.breaker.record_failure(
@@ -229,9 +259,28 @@ impl Upstream for HttpUpstream {
             self.config.breaker_cooldown_ms,
         );
         Err(LimenError::Storage(format!(
-            "upstream call failed after {} attempts: {last_error}",
-            self.config.max_retries + 1
+            "upstream call failed within {timeout_ms}ms: {last_error}"
         )))
+    }
+}
+
+impl Upstream for HttpUpstream {
+    fn name(&self) -> &'static str {
+        "openai-compatible-http"
+    }
+
+    fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse> {
+        let timeout = self.config.timeout_ms;
+        self.chat_bounded(request, timeout)
+    }
+
+    fn chat_with_deadline(
+        &self,
+        request: UpstreamRequest,
+        deadline_ms: Option<u64>,
+    ) -> Result<UpstreamResponse> {
+        let timeout = self.bounded_timeout_ms(deadline_ms);
+        self.chat_bounded(request, timeout)
     }
 
     fn stream(
@@ -386,6 +435,41 @@ mod tests {
         assert_eq!(parsed.usage.prompt_tokens, 100);
         assert_eq!(parsed.usage.completion_tokens, 20);
         assert_eq!(parsed.usage.cached_tokens, 40);
+    }
+
+    #[test]
+    fn request_deadline_only_tightens_the_transport_timeout() {
+        let upstream = HttpUpstream::new(UpstreamConfig {
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            timeout_ms: 30_000,
+            ..UpstreamConfig::default()
+        })
+        .unwrap();
+        assert_eq!(upstream.bounded_timeout_ms(Some(1_500)), 1_500);
+        assert_eq!(upstream.bounded_timeout_ms(Some(60_000)), 30_000);
+        assert_eq!(upstream.bounded_timeout_ms(None), 30_000);
+    }
+
+    #[test]
+    fn a_spent_deadline_never_reaches_the_network() {
+        let upstream = HttpUpstream::new(UpstreamConfig {
+            endpoint: "http://127.0.0.1:1/v1/chat/completions".into(),
+            ..UpstreamConfig::default()
+        })
+        .unwrap();
+        let error = upstream
+            .chat_with_deadline(
+                UpstreamRequest {
+                    model: "gpt-4o-mini".into(),
+                    messages: vec![ChatMessage::new("user", "hi")],
+                    stream: false,
+                    temperature: None,
+                    max_tokens: None,
+                },
+                Some(0),
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("deadline"), "{error}");
     }
 
     #[test]

@@ -92,7 +92,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/bus/tasks/{id}/messages?consumer=&wait_ms=` | 消费一条消息 |
 | `GET` | `/v1/bus/tasks/{id}/replay?from_seq=&kinds=` | 回放不可变日志 |
 | `GET` | `/v1/agents` | 按 Agent 的舰队总览：请求数、允许/拒绝/升级、拒绝率、token、成本、最近活跃 |
-| `GET` | `/v1/usage` | token 与估算成本合计，以及按模型拆分 |
+| `GET` | `/v1/usage` | 声明/真实 token 合计、结算成本、成本偏离、deadline 超时与按模型拆分 |
 | `GET` | `/metrics` | Prometheus 风格计数器，含 token 与按模型序列 |
 | `GET` | `/readyz` | 承载流量时 `200`，进入排空后 `503` |
 | — | `limen healthcheck` | 基于 `/readyz` 的 CLI 探针，退出码 `0`/`1`，不需要 `curl` |
@@ -227,6 +227,21 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 
 记录发生在最外层访问日志中间件里，所以鉴权和限流的拒绝也被计入——只统计成功请求的 P99 会把慢失败路径藏起来。
 
+## 真实用量、deadline 与成本告警
+
+用量在每个 turn 结算时只记录一次。上游返回 `usage` 块时，服务商上报的计数就是可计费的事实：它会替换调用方声明的计数，并按选中模型的 `ModelSpec` 计价，而不是按路由估算计价。没有配置上游、或服务商没有返回 `usage` 时，记录声明值并显式标注 `source: "declared"` / `"declared_fallback"`，估算值不会伪装成实测值。
+
+结算结果出现在三个地方：`GET /v1/usage`（`real_*` token、`settled_cost_usd`、按模型的 `settled_cost_usd` / `settled_calls`）、审计决策条目的 `usage` 字段，以及 `usage.settle` trace span。预算按结算后的 token 与成本扣减，不再按估算扣减。
+
+`deadline_ms` 是硬性请求预算，不是路由提示。网关会在路由前、上游调用前和返回前检查它，并把剩余预算传给 HTTP 传输层，慢服务商无法超出这个时间。超时的 turn 返回 `deny`，并带上已耗时与预算；如果服务商已经完成调用，其用量与成本仍会结算并出现在 `audit.usage` 里。
+
+| 环境变量 | 作用 | 默认 |
+| --- | --- | --- |
+| `LIMEN_COST_ALERT_PCT` | 实际成本相对估算偏离超过该百分比时告警 | `25` |
+| `LIMEN_COST_ALERT_MIN_USD` | 绝对金额低于该值时忽略偏离 | `0.000001` |
+
+同时超过两个阈值时，会增加 `limen_cost_divergences_total`、把绝对差额累加到 `limen_cost_divergence_usd`、打出 `cost.divergence` 警告日志，并向审计轨迹写入一条 `cost.divergence` 变更记录。`limen_deadline_exceeded_total` 统计 deadline 超时，`limen_budget_overruns_total` 统计结算成本超过预检预算的 turn。
+
 ## 日志
 
 每一行都是一个事件，带稳定的 `event` 名和机器可读字段，采集端不需要正则就能索引 `event`、`status`、`duration_ms`。
@@ -339,7 +354,7 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 - 总线日志与审计轨迹都是本地磁盘上的 append-only JSONL；审计条目额外组成 SHA-256 哈希链，可通过 `/v1/audit/verify` 验证。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额、密钥注入、TLS 终止、优雅关闭与单节点审计落盘已由上面几节覆盖。
 - trace 存储是有界内存环，满时淘汰最旧的 span。淘汰是 O(1)（`VecDeque::pop_front`）；原来用 `Vec::remove(0)`，一满就在写锁内整体搬移——容量 2000 时每个 span 25.6 µs，现在是 1.7 µs。
 - Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
-- 因此 token 监测记录的是调用方声明的 `input_tokens` / `expected_output_tokens`，以及来自 KV 决策表的 `cached_tokens`。成本按 `ModelSpec` 单价估算。这个版本没有分词器，也不校验上游用量；接入服务栈时，用适配器把真实 `usage` 喂进 `Metrics::record_usage`。
+- 用量的真实性取决于服务商。上游返回 `usage` 块时 Limen 以它结算，否则回退到调用方声明的计数；它不运行本地分词器。成本按 `ModelSpec` 单价计算，所以单价表与服务商不一致时会表现为成本偏离告警，而不是被静默吞掉。
 
 ## 许可证
 

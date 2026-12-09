@@ -548,7 +548,8 @@ async fn chat_completions(
         "limen": {
             "trace_id": response.trace_id,
             "decision": response.decision,
-            "stream_accepted": request.stream
+            "stream_accepted": request.stream,
+            "usage_source": response.audit.pointer("/usage/source").cloned().unwrap_or(JsonValue::Null)
         }
     })))
 }

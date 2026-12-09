@@ -142,7 +142,7 @@ pub struct AgentRequest {
     pub input_tokens: u64,
     #[serde(default = "default_output_tokens")]
     pub expected_output_tokens: u64,
-    /// Soft latency target in milliseconds.
+    /// Hard request budget in milliseconds. `0` disables the deadline.
     #[serde(default = "default_deadline")]
     pub deadline_ms: u64,
     #[serde(default)]
