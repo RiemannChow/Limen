@@ -269,6 +269,18 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 | --- | --- | --- |
 | `LIMEN_AUDIT_LOG_PATH` | append-only JSONL 文件；不配则只保留在内存 | 未设置 |
 | `LIMEN_AUDIT_LOG_CAPACITY` | `/v1/audit/trail` 背后的内存环深度 | `5000` |
+| `LIMEN_AUDIT_MAX_BYTES` | 活动文件达到该大小即轮转；`0` 表示不按大小轮转 | `67108864` |
+| `LIMEN_AUDIT_MAX_FILES` | 保留的代数（当前文件 + 轮转文件） | `10` |
+| `LIMEN_AUDIT_RETENTION_DAYS` | 删除超过该天数的轮转文件；`0` 表示不按时间清理 | `0` |
+| `LIMEN_AUDIT_SINK_URL` | 将每条记录镜像到 append-only HTTP 接收端 | 未设置 |
+| `LIMEN_AUDIT_SINK_TOKEN` | 远程接收端的 Bearer token | 未设置 |
+| `LIMEN_AUDIT_SINK_TIMEOUT_MS` | 接收端/锚定请求超时 | `2000` |
+| `LIMEN_AUDIT_SIGNING_KEY` | 对每条链 hash 做 HMAC 签名的密钥，验链时会校验签名 | 未设置 |
+| `LIMEN_AUDIT_ANCHOR_URL` | 接收已签名链尖的外部服务 | 未设置 |
+| `LIMEN_AUDIT_ANCHOR_EVERY` | 每 N 条记录锚定一次 | `100` |
+| `LIMEN_AUDIT_LOG_READS` | 把每次读取审计 API 记为 `audit.read` 变更条目 | `true` |
+
+轮转不会打断 hash 链；进程重启后会从保留文件中最后一条记录继续。远程接收端或锚定失败会计入 `limen_audit_sink_errors_total` / `limen_audit_anchor_errors_total`，并且不会让原始请求失败——本地文件仍是事实来源。`GET /v1/audit/trail`（以及 `/v1/audit/changes`）返回的 `status` 块会报告 `signed`、`rotations`、`sink_writes`、`sink_errors`、`anchors` 和 `anchor_errors`。
 
 每个条目一行，每次写入即刷盘，所以崩溃最多丢掉正在写的那一行。每条都带 `seq`、`prev` 和 `hash`；`hash` 是对该条目的规范化 JSON 与上一条 hash 做 SHA-256 的结果：
 

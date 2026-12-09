@@ -410,6 +410,19 @@ async fn metrics(State(state): State<Shared>) -> impl IntoResponse {
         "limen_audit_records_written_total {}\n",
         state.audit_trail.written()
     ));
+    let status = state.audit_trail.status();
+    for (metric, help) in [
+        ("sink_errors", "Remote audit sink failures"),
+        ("anchor_errors", "External audit anchor failures"),
+        ("rotations", "Audit log rotations"),
+    ] {
+        body.push_str(&format!("# HELP limen_audit_{metric}_total {help}\n"));
+        body.push_str(&format!("# TYPE limen_audit_{metric}_total counter\n"));
+        body.push_str(&format!(
+            "limen_audit_{metric}_total {}\n",
+            status[metric].as_u64().unwrap_or(0)
+        ));
+    }
     ([("content-type", "text/plain; version=0.0.4")], body)
 }
 
@@ -687,10 +700,12 @@ pub struct TrailQuery {
 /// of spans, the trail is the durable record of verdicts.
 async fn audit_trail(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Query(query): Query<TrailQuery>,
 ) -> Json<JsonValue> {
     let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let entries = state.audit_trail.recent(limit);
+    record_audit_read(&state, &headers, "trail", json!({"limit": limit}));
     Json(json!({
         "entries": entries,
         "count": entries.len(),
@@ -698,21 +713,38 @@ async fn audit_trail(
     }))
 }
 
+fn record_audit_read(state: &Gateway, headers: &HeaderMap, target: &str, detail: JsonValue) {
+    if !state.audit_log_reads {
+        return;
+    }
+    state.audit_trail.record_change(
+        change_actor(state, headers),
+        "audit.read",
+        target,
+        None,
+        detail,
+    );
+}
+
 /// Verify the hash chain behind the audit trail. With `audit_log_path`
 /// configured the whole durable file is checked; otherwise the in-memory ring
 /// is checked. A `200` response does not imply the trail is intact — clients
 /// must read `ok`.
-async fn audit_verify(State(state): State<Shared>) -> Json<VerifyReport> {
-    Json(state.audit_trail.verify())
+async fn audit_verify(State(state): State<Shared>, headers: HeaderMap) -> Json<VerifyReport> {
+    let report = state.audit_trail.verify();
+    record_audit_read(&state, &headers, "verify", json!({"ok": report.ok}));
+    Json(report)
 }
 
 /// State mutations only, filtered out of the combined decision/change trail.
 async fn audit_changes(
     State(state): State<Shared>,
+    headers: HeaderMap,
     Query(query): Query<TrailQuery>,
 ) -> Json<JsonValue> {
     let limit = query.limit.unwrap_or(50).clamp(1, 1000);
     let entries = state.audit_trail.recent_where("change", limit);
+    record_audit_read(&state, &headers, "changes", json!({"limit": limit}));
     Json(json!({
         "entries": entries,
         "count": entries.len(),
@@ -1276,10 +1308,12 @@ mod tests {
             .await
             .unwrap();
         let report: JsonValue = serde_json::from_slice(&body).unwrap();
-        assert_eq!(report["count"], 1);
-        assert_eq!(report["entries"][0]["agent_id"], "auditor");
-        assert_eq!(report["entries"][0]["decision"], "allow");
-        assert_eq!(report["entries"][0]["tenant"], "default");
+        // The first read of this trail is itself audited as `audit.read`.
+        assert_eq!(report["count"], 2);
+        assert_eq!(report["entries"][0]["action"], "audit.read");
+        assert_eq!(report["entries"][1]["agent_id"], "auditor");
+        assert_eq!(report["entries"][1]["decision"], "allow");
+        assert_eq!(report["entries"][1]["tenant"], "default");
     }
 
     #[tokio::test]
@@ -1435,7 +1469,31 @@ mod tests {
         let verify: VerifyReport = serde_json::from_slice(&body).unwrap();
         assert!(verify.ok, "{verify:?}");
         assert_eq!(verify.source, "memory");
-        assert_eq!(verify.checked, 6, "five changes plus one decision");
+        // Five changes, one decision, and the `audit.read` logged by the
+        // previous /v1/audit/changes call.
+        assert_eq!(verify.checked, 7);
+    }
+
+    #[tokio::test]
+    async fn audit_reads_are_recorded_as_changes() {
+        let gateway = Arc::new(Gateway::new(&GatewayConfig::default()).unwrap());
+        let app = router(gateway.clone());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(get_req("/v1/audit/trail"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let changes = gateway.audit_trail.recent_where("change", 10);
+        let reads: Vec<&JsonValue> = changes
+            .iter()
+            .filter(|entry| entry["action"] == "audit.read")
+            .collect();
+        assert_eq!(reads.len(), 2);
+        assert_eq!(reads[0]["target"], "trail");
+        assert!(reads[0]["seq"].as_u64().unwrap() > 0);
     }
 
     #[tokio::test]

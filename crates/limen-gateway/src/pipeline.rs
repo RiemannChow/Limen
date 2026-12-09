@@ -47,6 +47,7 @@ pub struct Gateway {
     pub policy_digest: String,
     pub graph_digest: String,
     pub replicas: usize,
+    pub audit_log_reads: bool,
     pub top_k: usize,
     bus_capacity: usize,
 }
@@ -147,9 +148,10 @@ impl Gateway {
                 &config.security,
                 Some(shared_state.clone()),
             )),
-            audit_trail: Arc::new(AuditTrail::new(
+            audit_trail: Arc::new(AuditTrail::with_config(
                 config.audit_log_path.as_deref(),
                 config.audit_log_capacity,
+                &config.audit,
             )?),
             readiness: Arc::new(Readiness::new()),
             shared_state,
@@ -158,6 +160,7 @@ impl Gateway {
             policy_digest: policy.digest(),
             graph_digest: graph.digest(),
             replicas: config.state.replicas,
+            audit_log_reads: config.audit.log_reads,
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
         })
