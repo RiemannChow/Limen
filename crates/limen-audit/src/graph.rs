@@ -5,7 +5,7 @@
 //! transition: `consumes` removes facts, `produces` adds them. This is the
 //! abstraction the reachability auditor explores.
 
-use limen_core::RiskTier;
+use limen_core::{short_hash, RiskTier};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -136,6 +136,12 @@ impl ToolGraph {
 
     pub fn contains(&self, tool: &str) -> bool {
         self.tools.contains_key(tool)
+    }
+
+    /// Stable identity for the enabled-tool graph. Included in decision
+    /// records so a verdict can be reproduced with the exact graph in force.
+    pub fn digest(&self) -> String {
+        short_hash(&serde_json::to_string(self).unwrap_or_default())
     }
 
     /// All tools currently enabled by the abstract state, optionally narrowed

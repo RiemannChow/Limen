@@ -11,7 +11,7 @@ use crate::runtime::Readiness;
 use crate::security::SecurityPolicy;
 use crate::tenant::{scoped_key, TenantRegistry};
 use crate::upstream::{ChatMessage, HttpUpstream, Upstream, UpstreamRequest};
-use limen_audit::{AuditEngine, ToolGraph, Verdict};
+use limen_audit::{AuditEngine, Verdict};
 use limen_bus::{Bus, Message, MessageKind, TaskState};
 use limen_cache::{CacheStore, KvCompatibility, KvRegistry, Router, RoutingRequest};
 use limen_core::{
@@ -42,6 +42,9 @@ pub struct Gateway {
     pub readiness: Arc<Readiness>,
     pub allow_dev_signing: bool,
     pub upstream: Option<Arc<dyn Upstream>>,
+    pub policy_version: String,
+    pub policy_digest: String,
+    pub graph_digest: String,
     pub top_k: usize,
     bus_capacity: usize,
 }
@@ -68,8 +71,9 @@ impl Gateway {
         upstream: Option<Arc<dyn Upstream>>,
     ) -> Result<Self> {
         config.validate()?;
-        let graph = ToolGraph::demo();
-        let audit = Arc::new(AuditEngine::new(graph, config.policy()));
+        let graph = config.tool_graph();
+        let policy = config.policy();
+        let audit = Arc::new(AuditEngine::new(graph.clone(), policy.clone()));
         let cache = CacheStore::new(config.cache_capacity_bytes, config.cache_ttl_ms);
         let models = config.models();
         let kv = Arc::new(KvRegistry::default());
@@ -121,7 +125,10 @@ impl Gateway {
             feedback: Arc::new(PolicyFeedback::new(
                 crate::feedback::FeedbackConfig::default(),
             )),
-            golden: Arc::new(GoldenStore::default()),
+            golden: Arc::new(match &config.golden_gate {
+                Some(gate) => crate::golden::install_gate(gate, &graph, &policy)?,
+                None => GoldenStore::with_graph(graph.clone()),
+            }),
             identity: Arc::new(IdentityAuthority::new(
                 config.identity.secret.as_bytes(),
                 config.identity.audience.clone(),
@@ -137,6 +144,9 @@ impl Gateway {
             )?),
             readiness: Arc::new(Readiness::new()),
             upstream,
+            policy_version: policy.version.clone(),
+            policy_digest: policy.digest(),
+            graph_digest: graph.digest(),
             top_k: config.top_k,
             bus_capacity: config.bus_capacity,
         })
@@ -221,6 +231,9 @@ impl Gateway {
                 "decision": &response.decision,
                 "reason": &response.reason,
                 "tools": tools,
+                "policy_version": &self.policy_version,
+                "policy_digest": &self.policy_digest,
+                "graph_digest": &self.graph_digest,
             }),
             Err(error) => json!({
                 "kind": "decision",
@@ -232,6 +245,9 @@ impl Gateway {
                 "decision": "error",
                 "reason": error.to_string(),
                 "tools": tools,
+                "policy_version": &self.policy_version,
+                "policy_digest": &self.policy_digest,
+                "graph_digest": &self.graph_digest,
             }),
         };
         self.audit_trail.record(entry);
@@ -862,6 +878,100 @@ mod tests {
         assert_eq!(response.decision, "allow");
         assert_eq!(response.audit["identity"]["principal"], "agent:worker");
         assert_eq!(response.audit["identity"]["tenant"], "acme");
+    }
+
+    #[test]
+    fn configured_graph_replaces_the_demo_tool_surface() {
+        use limen_audit::{ToolGraph, ToolSpec};
+
+        let mut graph = ToolGraph::demo();
+        graph.insert(
+            ToolSpec::new("seek_sql_query")
+                .description("Read from the knowledge base")
+                .produces(&["fact.internal_data"]),
+        );
+        let config = GatewayConfig {
+            tool_graph: Some(graph),
+            ..GatewayConfig::default()
+        };
+        let gateway = Gateway::new(&config).unwrap();
+        let response = gateway
+            .invoke(request(
+                vec![ToolCall::new("seek_sql_query")],
+                "query the knowledge base",
+            ))
+            .unwrap();
+        assert_eq!(response.decision, "allow", "{}", response.reason);
+        assert_eq!(gateway.graph_digest.len(), 16);
+        assert_eq!(gateway.policy_version, "demo-v1");
+
+        let denied = gateway
+            .invoke(request(vec![ToolCall::new("never_registered")], "call"))
+            .unwrap();
+        assert_eq!(denied.decision, "deny");
+        assert!(denied
+            .reason
+            .contains("not present in the enabled-tool graph"));
+    }
+
+    #[test]
+    fn golden_gate_refuses_to_start_on_a_regressed_policy() {
+        use crate::golden::{GoldenBaseline, GoldenDataset};
+        use limen_audit::{Policy, ToolGraph};
+        use std::collections::BTreeMap;
+
+        let root = std::env::temp_dir().join(format!(
+            "limen-golden-gate-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let dataset_path = root.join("dataset.json");
+        let baseline_path = root.join("baseline.json");
+        let demo = Policy::demo();
+        let dataset = GoldenDataset {
+            version: "gate-v1".into(),
+            cases: vec![crate::golden::GoldenCase {
+                id: "safe-fetch".into(),
+                tags: vec![],
+                steps: vec![crate::golden::GoldenStep {
+                    tool: "fetch_url".into(),
+                    observation: None,
+                    expected: "allow".into(),
+                }],
+            }],
+        };
+        let baseline = GoldenBaseline {
+            dataset_version: dataset.version.clone(),
+            policy: demo.clone(),
+            case_results: BTreeMap::from([("safe-fetch".to_string(), vec!["allow".to_string()])]),
+            pass_rate: 1.0,
+            created_at_ms: now_ms(),
+        };
+        std::fs::write(&dataset_path, serde_json::to_vec(&dataset).unwrap()).unwrap();
+        std::fs::write(&baseline_path, serde_json::to_vec(&baseline).unwrap()).unwrap();
+
+        let mut config = GatewayConfig::default();
+        config.golden_gate = Some(crate::config::GoldenGateConfig {
+            dataset_path: dataset_path.to_string_lossy().to_string(),
+            baseline_path: baseline_path.to_string_lossy().to_string(),
+            min_pass_rate: 1.0,
+        });
+        config.tool_graph = Some(ToolGraph::demo());
+        config.policy = Some(demo.clone());
+        assert!(Gateway::new(&config).is_ok());
+
+        // A policy that denies the golden happy path must block startup.
+        let mut regressed = demo.clone();
+        regressed.denied_tools.push("fetch_url".into());
+        config.policy = Some(regressed);
+        let error = Gateway::new(&config)
+            .err()
+            .expect("a regressed policy must be rejected")
+            .to_string();
+        assert!(error.contains("golden gate blocked startup"), "{error}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

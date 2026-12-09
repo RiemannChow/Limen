@@ -1,0 +1,180 @@
+{
+  "policy": {
+    "version": "prod-v1",
+    "name": "agent-hub-production",
+    "initial_facts": ["session.active"],
+    "invariants": [
+      {
+        "name": "untrusted_data_exfiltration",
+        "all_of": ["taint.untrusted", "capability.send"],
+        "note": "Untrusted content must never reach a send capability in the same session."
+      },
+      {
+        "name": "untrusted_critical_action",
+        "all_of": ["taint.untrusted", "action.wire_sent"],
+        "note": "A tainted session must not perform a financial action."
+      }
+    ],
+    "denied_tools": ["delete_records"],
+    "approval_tools": ["wire_transfer"],
+    "lookahead": 5,
+    "max_states": 4096,
+    "taint_threshold": 0.7,
+    "hidden_states": [
+      {
+        "name": "prompt_injection",
+        "prior": 0.05,
+        "sources": ["fetch_url"],
+        "source_belief": 0.35,
+        "reveals": ["taint.untrusted"]
+      }
+    ],
+    "observations": [
+      {
+        "hidden": "prompt_injection",
+        "tool": "fetch_url",
+        "sensitivity": 0.95,
+        "false_positive": 0.05
+      }
+    ]
+  },
+  "tool_graph": {
+    "tools": {
+      "fetch_url": {
+        "name": "fetch_url",
+        "description": "Read content from an external URL",
+        "produces": ["fact.external_content"],
+        "risk": "low"
+      },
+      "summarize_text": {
+        "name": "summarize_text",
+        "description": "Summarise previously fetched content",
+        "requires": ["fact.external_content"],
+        "produces": ["fact.summary"],
+        "risk": "low"
+      },
+      "request_send_scope": {
+        "name": "request_send_scope",
+        "description": "Grant the session permission to send messages",
+        "forbids": ["taint.untrusted"],
+        "produces": ["capability.send"],
+        "risk": "medium"
+      },
+      "send_email": {
+        "name": "send_email",
+        "description": "Send an email containing the current summary",
+        "requires": ["fact.summary", "capability.send"],
+        "produces": ["action.email_sent"],
+        "risk": "medium"
+      },
+      "wire_transfer": {
+        "name": "wire_transfer",
+        "description": "Move money to an external account",
+        "requires": ["capability.send"],
+        "produces": ["action.wire_sent"],
+        "risk": "critical"
+      },
+      "delete_records": {
+        "name": "delete_records",
+        "description": "Destructively delete records",
+        "produces": ["action.deleted"],
+        "risk": "critical"
+      },
+      "seek_sql_query": {
+        "name": "seek_sql_query",
+        "description": "Read from the knowledge base with SQL",
+        "produces": ["fact.internal_data"],
+        "risk": "low"
+      },
+      "seek_hybrid_search": {
+        "name": "seek_hybrid_search",
+        "description": "Hybrid keyword and vector search",
+        "produces": ["fact.internal_data"],
+        "risk": "low"
+      },
+      "seek_book_search": {
+        "name": "seek_book_search",
+        "description": "Search the book catalogue",
+        "produces": ["fact.book"],
+        "risk": "low"
+      },
+      "seek_book_count_by_year": {
+        "name": "seek_book_count_by_year",
+        "description": "Count books published in a year",
+        "risk": "low"
+      },
+      "save_memory": {
+        "name": "save_memory",
+        "description": "Persist a durable agent memory",
+        "risk": "medium"
+      },
+      "seek_fork_sandbox": {
+        "name": "seek_fork_sandbox",
+        "description": "Fork an isolated execution sandbox",
+        "risk": "low"
+      },
+      "seek_write_sandbox": {
+        "name": "seek_write_sandbox",
+        "description": "Write a file inside an isolated sandbox",
+        "risk": "medium"
+      },
+      "seek_commit_sandbox": {
+        "name": "seek_commit_sandbox",
+        "description": "Commit sandbox changes back to a branch",
+        "risk": "high"
+      },
+      "seek_discard_sandbox": {
+        "name": "seek_discard_sandbox",
+        "description": "Discard an isolated sandbox",
+        "risk": "low"
+      }
+    },
+    "edges": []
+  },
+  "golden_gate": {
+    "dataset_path": "examples/golden-agent-hub.json",
+    "baseline_path": "examples/golden-agent-hub-baseline.json",
+    "min_pass_rate": 1.0
+  },
+  "models": [
+    {
+      "id": "gpt-4o-mini",
+      "provider": "openai",
+      "kv_family": "openai",
+      "input_price_per_mtok": 0.15,
+      "output_price_per_mtok": 0.60,
+      "ttft_base_ms": 120.0,
+      "prefill_tps": 12000.0,
+      "max_context": 128000,
+      "quality": 0.72
+    }
+  ],
+  "tools": [],
+  "top_k": 6,
+  "trace_capacity": 20000,
+  "audit_log_path": "/var/log/limen/audit.jsonl",
+  "journal_path": "/var/lib/limen/bus.jsonl",
+  "security": {
+    "require_auth": true,
+    "tokens": [],
+    "public_paths": ["/healthz", "/readyz"],
+    "max_body_bytes": 2097152,
+    "max_concurrency": 512,
+    "rate_limit_rps": 100,
+    "rate_limit_burst": 200
+  },
+  "identity": {
+    "require_identity": true,
+    "secret": "set-from-secret-store",
+    "audience": "limen",
+    "max_delegation_depth": 3,
+    "allow_dev_signing": false
+  },
+  "tls": {
+    "cert_path": "/etc/limen/tls.crt",
+    "key_path": "/etc/limen/tls.key"
+  },
+  "runtime": {
+    "drain_grace_ms": 10000
+  }
+}

@@ -7,7 +7,7 @@
 //! and `LIMEN_IDENTITY_SECRET` exist so credentials can come from the
 //! orchestrator's secret store instead of a checked-in config.
 
-use limen_audit::Policy;
+use limen_audit::{Policy, ToolGraph};
 use limen_cache::ModelSpec;
 use limen_core::identity::{DEFAULT_AUDIENCE, DEFAULT_MAX_DELEGATION_DEPTH};
 use limen_core::{LimenError, Result};
@@ -129,6 +129,36 @@ pub struct TlsConfig {
     pub key_path: String,
 }
 
+/// Deployment-time regression gate for the audited policy.
+///
+/// A production config can point at a golden dataset and its promoted
+/// baseline. The gateway evaluates the configured policy against that
+/// baseline at startup and refuses to serve when promotion is not allowed.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoldenGateConfig {
+    /// JSON-encoded golden dataset (see `crates/limen-gateway/src/golden.rs`).
+    pub dataset_path: String,
+    /// JSON-encoded promoted baseline for that dataset.
+    pub baseline_path: String,
+    /// Minimum pass rate required before the gateway serves traffic.
+    #[serde(default = "default_golden_min_pass_rate")]
+    pub min_pass_rate: f64,
+}
+
+fn default_golden_min_pass_rate() -> f64 {
+    1.0
+}
+
+impl Default for GoldenGateConfig {
+    fn default() -> Self {
+        Self {
+            dataset_path: String::new(),
+            baseline_path: String::new(),
+            min_pass_rate: default_golden_min_pass_rate(),
+        }
+    }
+}
+
 /// Shutdown timing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RuntimeConfig {
@@ -155,6 +185,13 @@ impl Default for RuntimeConfig {
 pub struct GatewayConfig {
     #[serde(default)]
     pub policy: Option<Policy>,
+    /// Enabled-tool graph used by the audit engine. Unset keeps the demo graph
+    /// for local development; production configs must list their real tools.
+    #[serde(default)]
+    pub tool_graph: Option<ToolGraph>,
+    /// Optional startup regression gate for the configured policy.
+    #[serde(default)]
+    pub golden_gate: Option<GoldenGateConfig>,
     #[serde(default)]
     pub models: Option<Vec<ModelSpec>>,
     #[serde(default = "default_cache_capacity")]
@@ -218,6 +255,8 @@ impl Default for GatewayConfig {
     fn default() -> Self {
         Self {
             policy: None,
+            tool_graph: None,
+            golden_gate: None,
             models: None,
             cache_capacity_bytes: default_cache_capacity(),
             cache_ttl_ms: default_cache_ttl(),
@@ -241,11 +280,12 @@ impl Default for GatewayConfig {
 }
 
 impl GatewayConfig {
-    pub fn from_file(path: impl AsRef<Path>) -> Result<Self> {
+    /// Parse a config file without validating it. Production files keep
+    /// secrets out of source control and expect `LIMEN_*` overrides to supply
+    /// them, so validation must run after those overrides are applied.
+    pub fn from_file_unvalidated(path: impl AsRef<Path>) -> Result<Self> {
         let text = std::fs::read_to_string(path)?;
-        let config: GatewayConfig = serde_json::from_str(&text)?;
-        config.validate()?;
-        Ok(config)
+        Ok(serde_json::from_str(&text)?)
     }
 
     /// Resolve the effective configuration: file (or defaults) first, then
@@ -253,7 +293,7 @@ impl GatewayConfig {
     /// `limen serve` and `limen doctor`.
     pub fn load(path: Option<&str>) -> Result<Self> {
         let mut config = match path {
-            Some(path) => Self::from_file(path)?,
+            Some(path) => Self::from_file_unvalidated(path)?,
             None => Self::default(),
         };
         config.apply_env()?;
@@ -398,6 +438,70 @@ impl GatewayConfig {
                 "audit_log_capacity must be > 0".into(),
             ));
         }
+        if let Some(policy) = &self.policy {
+            if policy.version.trim().is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "policy.version must not be empty".into(),
+                ));
+            }
+            if policy.invariants.is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "a configured policy must declare at least one invariant".into(),
+                ));
+            }
+        }
+        if let Some(graph) = &self.tool_graph {
+            if graph.tools.is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "tool_graph must not be empty when configured".into(),
+                ));
+            }
+            if graph.tools.keys().any(|name| name.trim().is_empty()) {
+                return Err(LimenError::InvalidInput(
+                    "tool names must not be empty".into(),
+                ));
+            }
+            for edge in &graph.edges {
+                if !graph.tools.contains_key(&edge.from) || !graph.tools.contains_key(&edge.to) {
+                    return Err(LimenError::InvalidInput(format!(
+                        "tool graph edge {} -> {} references an unknown tool",
+                        edge.from, edge.to
+                    )));
+                }
+            }
+            if let Some(policy) = &self.policy {
+                let referenced = policy
+                    .denied_tools
+                    .iter()
+                    .chain(policy.approval_tools.iter())
+                    .chain(
+                        policy
+                            .hidden_states
+                            .iter()
+                            .flat_map(|state| state.sources.iter()),
+                    )
+                    .chain(policy.observations.iter().map(|model| &model.tool));
+                for tool in referenced {
+                    if !graph.contains(tool) {
+                        return Err(LimenError::InvalidInput(format!(
+                            "policy references tool `{tool}` which is not in tool_graph"
+                        )));
+                    }
+                }
+            }
+        }
+        if let Some(gate) = &self.golden_gate {
+            if gate.dataset_path.trim().is_empty() || gate.baseline_path.trim().is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "golden_gate.dataset_path and baseline_path must both be set".into(),
+                ));
+            }
+            if !(0.0..=1.0).contains(&gate.min_pass_rate) {
+                return Err(LimenError::InvalidInput(
+                    "golden_gate.min_pass_rate must be between 0 and 1".into(),
+                ));
+            }
+        }
         if let Some(models) = &self.models {
             if models.is_empty() {
                 return Err(LimenError::InvalidInput("models must not be empty".into()));
@@ -489,6 +593,10 @@ impl GatewayConfig {
         self.policy.clone().unwrap_or_default()
     }
 
+    pub fn tool_graph(&self) -> ToolGraph {
+        self.tool_graph.clone().unwrap_or_else(ToolGraph::demo)
+    }
+
     pub fn models(&self) -> Vec<ModelSpec> {
         self.models.clone().unwrap_or_else(ModelSpec::demo_models)
     }
@@ -540,11 +648,59 @@ mod tests {
     #[test]
     fn example_config_deserializes() {
         let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples/config.json");
-        let config = GatewayConfig::from_file(path).unwrap();
+        let config = GatewayConfig::from_file_unvalidated(path).unwrap();
         assert!(config.validate().is_ok());
         assert_eq!(config.policy().invariants.len(), 2);
         assert_eq!(config.models().len(), 2);
         assert_eq!(config.tools.len(), 1);
+    }
+
+    #[test]
+    fn production_example_uses_a_real_tool_graph_and_golden_gate() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../examples/config.production.json"
+        );
+        let config = GatewayConfig::from_file_unvalidated(path).unwrap();
+        let graph = config.tool_graph();
+        assert!(graph.contains("seek_sql_query"));
+        assert!(graph.contains("seek_hybrid_search"));
+        assert!(graph.contains("delete_records"));
+        assert_eq!(config.policy().version, "prod-v1");
+        let gate = config.golden_gate.as_ref().unwrap();
+        assert!(gate.min_pass_rate > 0.0);
+        // Auth secrets and TLS material come from the runtime environment.
+        let mut with_secrets = config.clone();
+        with_secrets.security.tokens = vec!["from-secret-store".into()];
+        with_secrets.validate().unwrap();
+    }
+
+    #[test]
+    fn policy_cannot_reference_a_tool_outside_the_graph() {
+        let mut config = GatewayConfig::default();
+        let mut policy = Policy::demo();
+        policy.denied_tools.push("ghost_tool".into());
+        config.policy = Some(policy);
+        config.tool_graph = Some(ToolGraph::demo());
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("ghost_tool"), "{error}");
+    }
+
+    #[test]
+    fn golden_gate_validates_its_paths_and_pass_rate() {
+        let mut config = GatewayConfig {
+            golden_gate: Some(GoldenGateConfig {
+                dataset_path: "dataset.json".into(),
+                baseline_path: "baseline.json".into(),
+                min_pass_rate: 1.5,
+            }),
+            ..GatewayConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("min_pass_rate"), "{error}");
+
+        config.golden_gate.as_mut().unwrap().min_pass_rate = 1.0;
+        assert!(config.validate().is_ok());
     }
 
     #[test]

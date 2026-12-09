@@ -5,6 +5,7 @@
 //! records what the promoted policy did on that dataset. Candidate policies
 //! are measured against both before promotion is allowed.
 
+use crate::config::GoldenGateConfig;
 use limen_audit::{AuditEngine, Policy, ToolGraph};
 use limen_core::{now_ms, LimenError, Result, ToolCall};
 use serde::{Deserialize, Serialize};
@@ -69,19 +70,55 @@ struct GoldenState {
 }
 
 /// In-memory store for the active dataset and its promoted baseline.
-#[derive(Debug, Default)]
+///
+/// The tool graph is part of the evaluation context: a policy that is safe on
+/// the demo graph can be unsafe once real tools are enabled, so golden runs
+/// must always use the same graph the gateway serves.
+#[derive(Debug)]
 pub struct GoldenStore {
+    graph: ToolGraph,
     state: Mutex<GoldenState>,
 }
 
+impl Default for GoldenStore {
+    fn default() -> Self {
+        Self::with_graph(ToolGraph::demo())
+    }
+}
+
 impl GoldenStore {
+    pub fn with_graph(graph: ToolGraph) -> Self {
+        Self {
+            graph,
+            state: Mutex::new(GoldenState::default()),
+        }
+    }
+
+    /// Install a pre-promoted baseline, e.g. the one a deployment gate just
+    /// verified from disk.
+    pub fn install(&self, dataset: GoldenDataset, baseline: GoldenBaseline) -> Result<()> {
+        if dataset.version != baseline.dataset_version {
+            return Err(LimenError::InvalidInput(format!(
+                "golden dataset version {} does not match baseline {}",
+                dataset.version, baseline.dataset_version
+            )));
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| LimenError::Storage("golden store lock poisoned".into()))?;
+        state.dataset = Some(dataset);
+        state.baseline = Some(baseline);
+        Ok(())
+    }
+
     pub fn create(&self, dataset: GoldenDataset, policy: Policy) -> Result<GoldenBaseline> {
         if dataset.cases.is_empty() {
             return Err(LimenError::InvalidInput(
                 "golden dataset must contain at least one case".into(),
             ));
         }
-        let results = run_dataset(&dataset, &policy);
+        let results = run_dataset(&dataset, &policy, &self.graph);
         let passed = dataset
             .cases
             .iter()
@@ -123,7 +160,13 @@ impl GoldenStore {
             .baseline
             .as_ref()
             .ok_or_else(|| LimenError::NotFound("no golden baseline exists".into()))?;
-        Ok(evaluate(dataset, baseline, candidate, min_pass_rate))
+        Ok(evaluate(
+            dataset,
+            baseline,
+            candidate,
+            min_pass_rate,
+            &self.graph,
+        ))
     }
 
     pub fn snapshot(&self) -> Result<GoldenSnapshot> {
@@ -145,12 +188,16 @@ fn case_expected(case: &GoldenCase) -> Vec<String> {
         .collect()
 }
 
-fn run_dataset(dataset: &GoldenDataset, policy: &Policy) -> BTreeMap<String, Vec<String>> {
+fn run_dataset(
+    dataset: &GoldenDataset,
+    policy: &Policy,
+    graph: &ToolGraph,
+) -> BTreeMap<String, Vec<String>> {
     dataset
         .cases
         .iter()
         .map(|case| {
-            let engine = AuditEngine::new(ToolGraph::demo(), policy.clone());
+            let engine = AuditEngine::new(graph.clone(), policy.clone());
             let labels = case
                 .steps
                 .iter()
@@ -176,8 +223,9 @@ pub fn evaluate(
     baseline: &GoldenBaseline,
     candidate: &Policy,
     min_pass_rate: f64,
+    graph: &ToolGraph,
 ) -> GoldenReport {
-    let results = run_dataset(dataset, candidate);
+    let results = run_dataset(dataset, candidate, graph);
     let mut report = GoldenReport {
         dataset_version: dataset.version.clone(),
         cases: dataset.cases.len(),
@@ -218,6 +266,43 @@ pub fn evaluate(
     }
     report.promotion_allowed = report.pass_rate >= min_pass_rate && report.regressions == 0;
     report
+}
+
+/// Load a promoted golden dataset and baseline and evaluate the configured
+/// policy against them. A non-promotable policy is a startup error: serving
+/// traffic with an unvalidated ruleset is exactly what this gate exists to
+/// prevent.
+pub fn install_gate(
+    gate: &GoldenGateConfig,
+    graph: &ToolGraph,
+    policy: &Policy,
+) -> Result<GoldenStore> {
+    let dataset_text = std::fs::read_to_string(&gate.dataset_path).map_err(|error| {
+        LimenError::Storage(format!(
+            "cannot read golden dataset {}: {error}",
+            gate.dataset_path
+        ))
+    })?;
+    let baseline_text = std::fs::read_to_string(&gate.baseline_path).map_err(|error| {
+        LimenError::Storage(format!(
+            "cannot read golden baseline {}: {error}",
+            gate.baseline_path
+        ))
+    })?;
+    let dataset: GoldenDataset = serde_json::from_str(&dataset_text)
+        .map_err(|error| LimenError::InvalidInput(format!("invalid golden dataset: {error}")))?;
+    let baseline: GoldenBaseline = serde_json::from_str(&baseline_text)
+        .map_err(|error| LimenError::InvalidInput(format!("invalid golden baseline: {error}")))?;
+    let store = GoldenStore::with_graph(graph.clone());
+    store.install(dataset.clone(), baseline.clone())?;
+    let report = store.evaluate(policy, gate.min_pass_rate)?;
+    if !report.promotion_allowed {
+        return Err(LimenError::InvalidInput(format!(
+            "golden gate blocked startup: pass_rate={:.3} (min {:.3}), regressions={}, failures={:?}",
+            report.pass_rate, gate.min_pass_rate, report.regressions, report.failures
+        )));
+    }
+    Ok(store)
 }
 
 pub fn demo_dataset() -> GoldenDataset {

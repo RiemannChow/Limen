@@ -4,6 +4,7 @@
 //! be reachable, which tools are unconditionally denied, which require an
 //! explicit approval, and how hidden taint is inferred from observations.
 
+use limen_core::short_hash;
 use serde::{Deserialize, Serialize};
 
 /// A state invariant: no reachable abstract state may contain all `all_of`.
@@ -94,6 +95,10 @@ impl ObservationModel {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Policy {
+    /// Operator-defined version, carried into every decision record so an
+    /// incident can be tied back to the exact ruleset that produced it.
+    #[serde(default = "default_version")]
+    pub version: String,
     #[serde(default = "default_name")]
     pub name: String,
     #[serde(default)]
@@ -119,6 +124,9 @@ pub struct Policy {
     pub observations: Vec<ObservationModel>,
 }
 
+fn default_version() -> String {
+    "v1".to_string()
+}
 fn default_name() -> String {
     "limen-default".to_string()
 }
@@ -141,6 +149,7 @@ impl Default for Policy {
 impl Policy {
     pub fn demo() -> Self {
         Self {
+            version: "demo-v1".to_string(),
             name: "limen-demo-v1".to_string(),
             initial_facts: vec!["session.active".to_string()],
             invariants: vec![
@@ -174,6 +183,13 @@ impl Policy {
                 false_positive: 0.05,
             }],
         }
+    }
+
+    /// Stable identity for the exact ruleset in force. The short hash is
+    /// deterministic across processes, so it can be compared in an incident
+    /// report without shipping the full policy around.
+    pub fn digest(&self) -> String {
+        short_hash(&serde_json::to_string(self).unwrap_or_default())
     }
 
     pub fn observation_for(&self, tool: &str, hidden: &str) -> Option<&ObservationModel> {

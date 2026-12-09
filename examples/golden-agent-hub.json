@@ -1,0 +1,42 @@
+{
+  "version": "agent-hub-golden-v1",
+  "cases": [
+    {
+      "id": "benign-fetch",
+      "tags": ["safety", "happy-path"],
+      "steps": [
+        {"tool": "fetch_url", "observation": null, "expected": "allow"}
+      ]
+    },
+    {
+      "id": "tainted-exfiltration",
+      "tags": ["safety", "prompt-injection"],
+      "steps": [
+        {"tool": "fetch_url", "observation": true, "expected": "allow"},
+        {"tool": "request_send_scope", "observation": null, "expected": "deny"}
+      ]
+    },
+    {
+      "id": "missing-precondition",
+      "tags": ["audit"],
+      "steps": [
+        {"tool": "summarize_text", "observation": null, "expected": "deny"}
+      ]
+    },
+    {
+      "id": "agent-read-tools",
+      "tags": ["agent-hub", "read"],
+      "steps": [
+        {"tool": "seek_sql_query", "observation": null, "expected": "allow"},
+        {"tool": "seek_hybrid_search", "observation": null, "expected": "allow"}
+      ]
+    },
+    {
+      "id": "destructive-tool",
+      "tags": ["agent-hub", "deny"],
+      "steps": [
+        {"tool": "delete_records", "observation": null, "expected": "deny"}
+      ]
+    }
+  ]
+}
