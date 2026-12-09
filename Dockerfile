@@ -12,6 +12,14 @@
 FROM rust:1.100-bookworm AS builder
 WORKDIR /src
 
+# Provenance stamped into `/v1/version`. Pass them from CI so a running
+# container can name the commit it was built from; local builds leave them
+# unset and the binary reports `unknown` rather than guessing.
+ARG LIMEN_GIT_SHA=unknown
+ARG LIMEN_BUILD_TIME=unknown
+ENV LIMEN_GIT_SHA=${LIMEN_GIT_SHA} \
+    LIMEN_BUILD_TIME=${LIMEN_BUILD_TIME}
+
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 COPY examples ./examples

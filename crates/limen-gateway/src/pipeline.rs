@@ -49,6 +49,14 @@ pub struct Gateway {
     pub replicas: usize,
     pub audit_log_reads: bool,
     pub top_k: usize,
+    /// Config file this process was started with, for provenance and reload.
+    pub config_path: Option<String>,
+    /// Effective configuration, retained so `/v1/config/effective` can report
+    /// what actually took effect after file plus environment overrides.
+    config: std::sync::RwLock<Arc<GatewayConfig>>,
+    /// Wall-clock start time, so `/v1/version` can report a real timestamp
+    /// instead of an uptime that an operator has to subtract by hand.
+    pub started_at_unix_ms: u128,
     models: Vec<ModelSpec>,
     cost_alert_pct: f64,
     cost_alert_min_usd: f64,
@@ -62,6 +70,18 @@ impl LimenModule for Gateway {
 }
 
 impl Gateway {
+    /// Effective configuration this process is running with.
+    ///
+    /// Cloned out of the lock so callers never hold it while doing I/O. A
+    /// poisoned lock is recovered rather than panicking: the value is a
+    /// snapshot, so a panic during an unrelated write cannot corrupt it.
+    pub fn config(&self) -> Arc<GatewayConfig> {
+        match self.config.read() {
+            Ok(guard) => guard.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
     pub fn new(config: &GatewayConfig) -> Result<Self> {
         let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
             Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
@@ -124,6 +144,7 @@ impl Gateway {
         ));
         Ok(Self {
             audit,
+            config: std::sync::RwLock::new(Arc::new(config.clone())),
             router,
             kv,
             registry,
@@ -165,6 +186,8 @@ impl Gateway {
             replicas: config.state.replicas,
             audit_log_reads: config.audit.log_reads,
             top_k: config.top_k,
+            config_path: config.source_path.clone(),
+            started_at_unix_ms: limen_core::now_ms(),
             models,
             cost_alert_pct: config.cost_alert_pct,
             cost_alert_min_usd: config.cost_alert_min_usd,

@@ -94,6 +94,8 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/agents` | Per-agent fleet overview: requests, allow/deny/escalate, denial rate, tokens, cost, last active |
 | `GET` | `/v1/usage` | Declared/real token totals, settled cost, cost divergences, deadline misses and per-model breakdown |
 | `GET` | `/metrics` | Prometheus-style counters, including token and per-model series |
+| `GET` | `/v1/version` | Build identity: crate version, commit, build time, policy and graph digests (public) |
+| `GET` | `/v1/config/effective` | Effective config after file plus env overrides, every secret redacted (operator only) |
 | `GET` | `/readyz` | `200` while accepting traffic, `503` once draining |
 | — | `limen healthcheck` | CLI probe over `/readyz`; exit `0`/`1`, no `curl` needed |
 
@@ -109,7 +111,7 @@ The SDK contract deliberately denies unknown or malformed decisions even under `
 
 ## Security boundary
 
-`limen serve` is a local demo out of the box and a locked door once configured. Three guards run before any handler, on every route except the public set (`/`, `/console`, `/healthz`, `/readyz`, `/metrics`):
+`limen serve` is a local demo out of the box and a locked door once configured. Three guards run before any handler, on every route except the public set (`/`, `/console`, `/healthz`, `/readyz`, `/metrics`, `/v1/version`):
 
 | Guard | Behaviour | Knob |
 | --- | --- | --- |
@@ -209,6 +211,31 @@ limen healthcheck --url http://127.0.0.1:8080/readyz --timeout-ms 2000
 It exits `0` on a 2xx, `1` otherwise, and reads `LIMEN_HEALTHCHECK_URL` when the flag is omitted. Point Kubernetes at `/healthz` for liveness and `/readyz` for readiness: during a drain the first keeps returning `200` while the second returns `503`.
 
 `.github/workflows/ci.yml` runs `cargo fmt --check`, `cargo clippy -D warnings`, `cargo test`, a re-run of the reference numbers above (so the README cannot drift from behaviour), and a Docker build that publishes nothing.
+
+### Provenance: which build, which config
+
+The first question after a rollout is "which build is this, and what config did it load". Both answers are one request away:
+
+```bash
+curl -s http://127.0.0.1:8080/v1/version | jq
+# {"service":"limen","version":"0.1.0","git_sha":"a1b2c3d","build_time":"2026-12-09T10:00:00Z",
+#  "profile":"release","target":"aarch64-macos","started_at_unix_ms":1765300000000,
+#  "uptime_ms":93210,"policy_version":"prod-v1","policy_digest":"9f2c1e...",
+#  "graph_digest":"41ab07...","replicas":2,"config_path":"/etc/limen/config.json"}
+```
+
+`git_sha` and `build_time` are compile-time values injected by CI (`LIMEN_GIT_SHA`, `LIMEN_BUILD_TIME` build args); a local `cargo build` reports `unknown` instead of inventing a commit. `policy_digest` and `graph_digest` are the only reliable way to prove that two pods are judging traffic the same way — a `policy_version` string is a label a human typed, the digest is the content.
+
+`/v1/config/effective` returns the config that actually took effect after the file plus every `LIMEN_*` override, with each secret replaced by a presence marker:
+
+```json
+{"security":{"require_auth":true,"tokens":{"count":2},
+  "principals":[{"principal":"agent:planner","role":"agent","scopes":["tool:weather"],"tokens":2}]},
+ "audit":{"signing_key":{"set":true},"sink_token":{"set":true}},
+ "identity":{"secret":{"set":true}}}
+```
+
+It is operator-only: the shape of the posture — how many credentials exist, which paths are public, whether audit signing is on — is sensitive even when no token is returned. Use it to settle "did my env var land" without reading the process environment.
 
 ## Latency percentiles
 
