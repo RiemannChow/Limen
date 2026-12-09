@@ -160,6 +160,74 @@ pub struct TlsConfig {
     pub key_path: String,
 }
 
+/// Compliance controls for the audit trail.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AuditConfig {
+    /// Rotate the JSONL file once it exceeds this many bytes. `0` disables
+    /// size-based rotation.
+    #[serde(default = "default_audit_max_bytes")]
+    pub max_bytes: u64,
+    /// Number of rotated files to keep. Oldest files are pruned first.
+    #[serde(default = "default_audit_max_files")]
+    pub max_files: usize,
+    /// Delete rotated files older than this many days. `0` disables age-based
+    /// retention.
+    #[serde(default)]
+    pub retention_days: u64,
+    /// Optional append-only HTTP sink. Each JSONL line is POSTed here too.
+    #[serde(default)]
+    pub sink_url: Option<String>,
+    /// Bearer token for the sink. Usually supplied via `LIMEN_AUDIT_SINK_TOKEN`.
+    #[serde(default)]
+    pub sink_token: Option<String>,
+    #[serde(default = "default_audit_sink_timeout_ms")]
+    pub sink_timeout_ms: u64,
+    /// HMAC key used to sign each chain hash. Set via `LIMEN_AUDIT_SIGNING_KEY`.
+    #[serde(default)]
+    pub signing_key: Option<String>,
+    /// Optional external hash anchor. The chain tip is POSTed every N entries.
+    #[serde(default)]
+    pub anchor_url: Option<String>,
+    #[serde(default = "default_anchor_every")]
+    pub anchor_every: u64,
+    /// Log every read of the audit API as a `audit.read` change entry.
+    #[serde(default = "default_true")]
+    pub log_reads: bool,
+}
+
+fn default_audit_max_bytes() -> u64 {
+    64 * 1024 * 1024
+}
+fn default_audit_max_files() -> usize {
+    10
+}
+fn default_audit_sink_timeout_ms() -> u64 {
+    2_000
+}
+fn default_anchor_every() -> u64 {
+    100
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AuditConfig {
+    fn default() -> Self {
+        Self {
+            max_bytes: default_audit_max_bytes(),
+            max_files: default_audit_max_files(),
+            retention_days: 0,
+            sink_url: None,
+            sink_token: None,
+            sink_timeout_ms: default_audit_sink_timeout_ms(),
+            signing_key: None,
+            anchor_url: None,
+            anchor_every: default_anchor_every(),
+            log_reads: true,
+        }
+    }
+}
+
 /// Deployment-time regression gate for the audited policy.
 ///
 /// A production config can point at a golden dataset and its promoted
@@ -239,6 +307,8 @@ pub struct GatewayConfig {
     /// Depth of the in-memory audit ring backing `/v1/audit/trail`.
     #[serde(default = "default_audit_log_capacity")]
     pub audit_log_capacity: usize,
+    #[serde(default)]
+    pub audit: AuditConfig,
     #[serde(default = "default_trace_capacity")]
     pub trace_capacity: usize,
     #[serde(default)]
@@ -298,6 +368,7 @@ impl Default for GatewayConfig {
             journal_path: None,
             audit_log_path: None,
             audit_log_capacity: default_audit_log_capacity(),
+            audit: AuditConfig::default(),
             trace_capacity: default_trace_capacity(),
             tools: Vec::new(),
             top_k: default_top_k(),
@@ -365,6 +436,16 @@ impl GatewayConfig {
     /// | `LIMEN_JOURNAL_PATH` | `journal_path` |
     /// | `LIMEN_AUDIT_LOG_PATH` | `audit_log_path` |
     /// | `LIMEN_AUDIT_LOG_CAPACITY` | `audit_log_capacity` |
+    /// | `LIMEN_AUDIT_MAX_BYTES` | `audit.max_bytes` |
+    /// | `LIMEN_AUDIT_MAX_FILES` | `audit.max_files` |
+    /// | `LIMEN_AUDIT_RETENTION_DAYS` | `audit.retention_days` |
+    /// | `LIMEN_AUDIT_SINK_URL` | `audit.sink_url` |
+    /// | `LIMEN_AUDIT_SINK_TOKEN` | `audit.sink_token` |
+    /// | `LIMEN_AUDIT_SINK_TIMEOUT_MS` | `audit.sink_timeout_ms` |
+    /// | `LIMEN_AUDIT_SIGNING_KEY` | `audit.signing_key` |
+    /// | `LIMEN_AUDIT_ANCHOR_URL` | `audit.anchor_url` |
+    /// | `LIMEN_AUDIT_ANCHOR_EVERY` | `audit.anchor_every` |
+    /// | `LIMEN_AUDIT_LOG_READS` | `audit.log_reads` |
     /// | `LIMEN_TLS_CERT` | `tls.cert_path` |
     /// | `LIMEN_TLS_KEY` | `tls.key_path` |
     /// | `LIMEN_DRAIN_GRACE_MS` | `runtime.drain_grace_ms` |
@@ -432,6 +513,36 @@ impl GatewayConfig {
         }
         if let Some(value) = get("LIMEN_AUDIT_LOG_CAPACITY") {
             self.audit_log_capacity = parse_usize("LIMEN_AUDIT_LOG_CAPACITY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_MAX_BYTES") {
+            self.audit.max_bytes = parse_u64("LIMEN_AUDIT_MAX_BYTES", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_MAX_FILES") {
+            self.audit.max_files = parse_usize("LIMEN_AUDIT_MAX_FILES", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_RETENTION_DAYS") {
+            self.audit.retention_days = parse_u64("LIMEN_AUDIT_RETENTION_DAYS", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_SINK_URL") {
+            self.audit.sink_url = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_AUDIT_SINK_TOKEN") {
+            self.audit.sink_token = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_AUDIT_SINK_TIMEOUT_MS") {
+            self.audit.sink_timeout_ms = parse_u64("LIMEN_AUDIT_SINK_TIMEOUT_MS", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_SIGNING_KEY") {
+            self.audit.signing_key = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_AUDIT_ANCHOR_URL") {
+            self.audit.anchor_url = if value.is_empty() { None } else { Some(value) };
+        }
+        if let Some(value) = get("LIMEN_AUDIT_ANCHOR_EVERY") {
+            self.audit.anchor_every = parse_u64("LIMEN_AUDIT_ANCHOR_EVERY", &value)?;
+        }
+        if let Some(value) = get("LIMEN_AUDIT_LOG_READS") {
+            self.audit.log_reads = parse_bool("LIMEN_AUDIT_LOG_READS", &value)?;
         }
         if let Some(value) = get("LIMEN_DRAIN_GRACE_MS") {
             self.runtime.drain_grace_ms = parse_u64("LIMEN_DRAIN_GRACE_MS", &value)?;
@@ -553,6 +664,21 @@ impl GatewayConfig {
                     }
                 }
             }
+        }
+        if self.audit.max_files == 0 {
+            return Err(LimenError::InvalidInput(
+                "audit.max_files must be > 0".into(),
+            ));
+        }
+        if self.audit.sink_timeout_ms == 0 {
+            return Err(LimenError::InvalidInput(
+                "audit.sink_timeout_ms must be > 0".into(),
+            ));
+        }
+        if self.audit.anchor_every == 0 {
+            return Err(LimenError::InvalidInput(
+                "audit.anchor_every must be > 0".into(),
+            ));
         }
         if let Some(gate) = &self.golden_gate {
             if gate.dataset_path.trim().is_empty() || gate.baseline_path.trim().is_empty() {
@@ -912,6 +1038,55 @@ mod tests {
             config.state.shared_path.as_deref(),
             Some("/shared/state.json")
         );
+    }
+
+    #[test]
+    fn audit_compliance_settings_come_from_the_environment() {
+        let mut config = GatewayConfig::default();
+        config
+            .apply_env_from(|key| match key {
+                "LIMEN_AUDIT_MAX_BYTES" => Some("2048".into()),
+                "LIMEN_AUDIT_MAX_FILES" => Some("12".into()),
+                "LIMEN_AUDIT_RETENTION_DAYS" => Some("30".into()),
+                "LIMEN_AUDIT_SINK_URL" => Some("https://siem.example/audit".into()),
+                "LIMEN_AUDIT_SINK_TOKEN" => Some("secret".into()),
+                "LIMEN_AUDIT_SIGNING_KEY" => Some("hmac-key".into()),
+                "LIMEN_AUDIT_SINK_TIMEOUT_MS" => Some("1500".into()),
+                "LIMEN_AUDIT_ANCHOR_URL" => Some("https://anchor.example/tip".into()),
+                "LIMEN_AUDIT_ANCHOR_EVERY" => Some("25".into()),
+                "LIMEN_AUDIT_LOG_READS" => Some("false".into()),
+                _ => None,
+            })
+            .unwrap();
+        config.validate().unwrap();
+        assert_eq!(config.audit.max_bytes, 2048);
+        assert_eq!(config.audit.max_files, 12);
+        assert_eq!(config.audit.retention_days, 30);
+        assert_eq!(config.audit.sink_timeout_ms, 1500);
+        assert_eq!(config.audit.anchor_every, 25);
+        assert!(!config.audit.log_reads);
+        assert_eq!(
+            config.audit.sink_url.as_deref(),
+            Some("https://siem.example/audit")
+        );
+        assert_eq!(config.audit.sink_token.as_deref(), Some("secret"));
+        assert_eq!(config.audit.signing_key.as_deref(), Some("hmac-key"));
+        assert_eq!(
+            config.audit.anchor_url.as_deref(),
+            Some("https://anchor.example/tip")
+        );
+    }
+
+    #[test]
+    fn invalid_audit_timing_fails_closed() {
+        let config = GatewayConfig {
+            audit: AuditConfig {
+                anchor_every: 0,
+                ..AuditConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        assert!(config.validate().is_err());
     }
 
     #[test]

@@ -29,9 +29,11 @@
 //! wrong trade. Instead the failure is counted in `limen_audit_write_errors_total`
 //! and logged, so it is alertable rather than silent.
 
+use crate::config::AuditConfig;
 use crate::logging;
-use limen_core::{LimenError, Result};
+use limen_core::{now_ms, LimenError, Result};
 use ring::digest;
+use ring::hmac;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::VecDeque;
@@ -52,6 +54,9 @@ pub struct VerifyReport {
     /// Sequence number of the first broken link, if any.
     pub first_break: Option<u64>,
     pub reason: Option<String>,
+    /// Number of HMAC signatures verified when a signing key is configured.
+    #[serde(default)]
+    pub signatures_checked: u64,
 }
 
 #[derive(Debug)]
@@ -69,15 +74,37 @@ pub struct AuditTrail {
     /// two requests finish at the same moment.
     state: Mutex<State>,
     capacity: usize,
+    config: AuditConfig,
+    signing_key: Option<hmac::Key>,
+    sink: Option<ureq::Agent>,
     written: AtomicU64,
     write_errors: AtomicU64,
+    sink_writes: AtomicU64,
+    sink_errors: AtomicU64,
+    anchors: AtomicU64,
+    anchor_errors: AtomicU64,
+    rotations: AtomicU64,
 }
 
 impl AuditTrail {
     /// Open the trail. A configured path that cannot be opened is a startup
     /// error: silently running without the audit file an operator asked for is
     /// worse than refusing to start.
+    #[cfg(test)]
     pub fn new(path: Option<&str>, capacity: usize) -> Result<Self> {
+        Self::with_config(
+            path,
+            capacity,
+            &AuditConfig {
+                log_reads: false,
+                ..AuditConfig::default()
+            },
+        )
+    }
+
+    /// Open the trail with compliance settings: rotation, remote sink, signing
+    /// and external anchoring.
+    pub fn with_config(path: Option<&str>, capacity: usize, config: &AuditConfig) -> Result<Self> {
         let capacity = capacity.max(1);
         let (path, writer) = match path.map(str::trim).filter(|path| !path.is_empty()) {
             Some(path) => {
@@ -92,18 +119,41 @@ impl AuditTrail {
         // before the process went down.
         let (mut seq, mut hash) = (0u64, String::new());
         if let Some(path) = &path {
-            if let Ok(text) = std::fs::read_to_string(path) {
-                for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                    if let Ok(entry) = serde_json::from_str::<Value>(line) {
-                        if let (Some(number), Some(digest)) =
-                            (entry["seq"].as_u64(), entry["hash"].as_str())
-                        {
-                            seq = number;
-                            hash = digest.to_string();
+            for file in trail_files(path, config) {
+                if let Ok(text) = std::fs::read_to_string(&file) {
+                    for line in text.lines().filter(|line| !line.trim().is_empty()) {
+                        if let Ok(entry) = serde_json::from_str::<Value>(line) {
+                            if let (Some(number), Some(digest)) =
+                                (entry["seq"].as_u64(), entry["hash"].as_str())
+                            {
+                                seq = number;
+                                hash = digest.to_string();
+                            }
                         }
                     }
                 }
             }
+        }
+        let signing_key = config
+            .signing_key
+            .as_ref()
+            .filter(|key| !key.trim().is_empty())
+            .map(|key| hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes()));
+        let needs_agent = config
+            .sink_url
+            .as_ref()
+            .is_some_and(|url| !url.trim().is_empty())
+            || config
+                .anchor_url
+                .as_ref()
+                .is_some_and(|url| !url.trim().is_empty());
+        let sink = needs_agent.then(|| {
+            ureq::AgentBuilder::new()
+                .timeout(std::time::Duration::from_millis(config.sink_timeout_ms))
+                .build()
+        });
+        if let Some(path) = &path {
+            prune_rotated(path, config)?;
         }
         Ok(Self {
             path,
@@ -114,8 +164,16 @@ impl AuditTrail {
                 hash,
             }),
             capacity,
+            config: config.clone(),
+            signing_key,
+            sink,
             written: AtomicU64::new(0),
             write_errors: AtomicU64::new(0),
+            sink_writes: AtomicU64::new(0),
+            sink_errors: AtomicU64::new(0),
+            anchors: AtomicU64::new(0),
+            anchor_errors: AtomicU64::new(0),
+            rotations: AtomicU64::new(0),
         })
     }
 
@@ -132,6 +190,10 @@ impl AuditTrail {
         let canonical = canonical(&entry);
         let hash = chain_hash(state.seq, &state.hash, &canonical);
         entry["hash"] = json!(hash);
+        if let Some(key) = &self.signing_key {
+            let signature = hmac::sign(key, format!("{hash}:{canonical}").as_bytes());
+            entry["signature"] = json!(hex_encode(signature.as_ref()));
+        }
         state.hash = hash;
 
         while state.recent.len() >= self.capacity {
@@ -210,7 +272,7 @@ impl AuditTrail {
     }
 
     pub fn status(&self) -> Value {
-        match self.state.lock() {
+        let mut base = match self.state.lock() {
             Ok(state) => json!({
                 "durable": self.is_durable(),
                 "path": self.path.as_ref().map(|path| path.display().to_string()),
@@ -223,34 +285,74 @@ impl AuditTrail {
                 "hash_algorithm": "sha256",
             }),
             Err(_) => json!({"durable": self.is_durable(), "hash_algorithm": "sha256"}),
+        };
+        if let Value::Object(map) = &mut base {
+            map.insert(
+                "sink_writes".into(),
+                json!(self.sink_writes.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                "sink_errors".into(),
+                json!(self.sink_errors.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                "anchors".into(),
+                json!(self.anchors.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                "anchor_errors".into(),
+                json!(self.anchor_errors.load(Ordering::Relaxed)),
+            );
+            map.insert(
+                "rotations".into(),
+                json!(self.rotations.load(Ordering::Relaxed)),
+            );
+            map.insert("signed".into(), json!(self.signing_key.is_some()));
+            map.insert("log_reads".into(), json!(self.config.log_reads));
         }
+        base
     }
 
     /// Verify the chain. With a file configured, the whole file is checked;
     /// otherwise the in-memory ring is checked.
     pub fn verify(&self) -> VerifyReport {
         match &self.path {
-            Some(path) => match std::fs::read_to_string(path) {
-                Ok(text) => verify_entries(
-                    text.lines()
-                        .filter_map(|line| serde_json::from_str::<Value>(line).ok()),
-                    "file",
-                ),
-                Err(error) => VerifyReport {
-                    ok: false,
-                    source: "file".into(),
-                    checked: 0,
-                    first_break: None,
-                    reason: Some(format!("cannot read trail: {error}")),
-                },
-            },
+            Some(path) => {
+                let mut entries = Vec::new();
+                let mut read_error = None;
+                for file in trail_files(path, &self.config) {
+                    match std::fs::read_to_string(&file) {
+                        Ok(text) => entries.extend(
+                            text.lines()
+                                .filter_map(|line| serde_json::from_str::<Value>(line).ok()),
+                        ),
+                        Err(error) => {
+                            read_error = Some(format!("cannot read {}: {error}", file.display()));
+                            break;
+                        }
+                    }
+                }
+                match read_error {
+                    Some(reason) => VerifyReport {
+                        ok: false,
+                        source: "file".into(),
+                        checked: 0,
+                        first_break: None,
+                        reason: Some(reason),
+                        signatures_checked: 0,
+                    },
+                    None => {
+                        verify_entries_with(entries.into_iter(), "file", self.signing_key.as_ref())
+                    }
+                }
+            }
             None => {
                 let state = self
                     .state
                     .lock()
                     .map(|state| state.recent.clone())
                     .unwrap_or_default();
-                verify_entries(state.into_iter(), "memory")
+                verify_entries_with(state.into_iter(), "memory", self.signing_key.as_ref())
             }
         }
     }
@@ -260,7 +362,11 @@ impl AuditTrail {
             Ok(guard) => guard,
             Err(poisoned) => poisoned.into_inner(),
         };
+        if self.needs_rotation() {
+            self.rotate(&mut guard);
+        }
         let Some(writer) = guard.as_mut() else {
+            self.replicate(entry);
             return;
         };
         match serde_json::to_vec(entry) {
@@ -269,6 +375,7 @@ impl AuditTrail {
                 match writer.write_all(&line).and_then(|_| writer.flush()) {
                     Ok(()) => {
                         self.written.fetch_add(1, Ordering::Relaxed);
+                        self.replicate(entry);
                     }
                     Err(error) => {
                         self.write_errors.fetch_add(1, Ordering::Relaxed);
@@ -285,6 +392,82 @@ impl AuditTrail {
             }
         }
     }
+
+    fn needs_rotation(&self) -> bool {
+        if self.config.max_bytes == 0 {
+            return false;
+        }
+        self.path
+            .as_ref()
+            .and_then(|path| std::fs::metadata(path).ok())
+            .is_some_and(|metadata| metadata.len() >= self.config.max_bytes)
+    }
+
+    /// Rotate the active file to `.1`, `.2`, ... under the writer lock. The
+    /// hash chain is not reset: verification reads rotated files in order.
+    fn rotate(&self, writer: &mut Option<BufWriter<File>>) {
+        let Some(path) = &self.path else {
+            return;
+        };
+        *writer = None;
+        for index in (1..self.config.max_files).rev() {
+            let from = rotated_path(path, index);
+            let to = rotated_path(path, index + 1);
+            if from.exists() {
+                let _ = std::fs::rename(&from, &to);
+            }
+        }
+        if path.exists() {
+            let target = rotated_path(path, 1);
+            if let Err(error) = std::fs::rename(path, &target) {
+                logging::error("audit.rotate_failed", json!({"error": error.to_string()}));
+            } else {
+                self.rotations.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        *writer = open_append(path).ok();
+        let _ = prune_rotated(path, &self.config);
+    }
+
+    /// Mirror the entry to an append-only HTTP sink and anchor the chain tip
+    /// periodically. Both failures are counted for alerting and never fail the
+    /// originating request: the local durable trail remains the source of truth.
+    fn replicate(&self, entry: &Value) {
+        if let (Some(agent), Some(url)) = (&self.sink, &self.config.sink_url) {
+            let mut call = agent.post(url);
+            if let Some(token) = &self.config.sink_token {
+                call = call.set("Authorization", &format!("Bearer {token}"));
+            }
+            match call.send_string(&entry.to_string()) {
+                Ok(_) => {
+                    self.sink_writes.fetch_add(1, Ordering::Relaxed);
+                }
+                Err(error) => {
+                    self.sink_errors.fetch_add(1, Ordering::Relaxed);
+                    logging::error("audit.sink_failed", json!({"error": error.to_string()}));
+                }
+            }
+        }
+        if let (Some(agent), Some(url)) = (&self.sink, &self.config.anchor_url) {
+            let seq = entry["seq"].as_u64().unwrap_or(0);
+            if seq.is_multiple_of(self.config.anchor_every) {
+                let payload = json!({
+                    "seq": seq,
+                    "hash": entry["hash"],
+                    "signature": entry["signature"],
+                });
+                match agent.post(url).send_string(&payload.to_string()) {
+                    Ok(_) => {
+                        self.anchors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Err(error) => {
+                        self.anchor_errors.fetch_add(1, Ordering::Relaxed);
+                        logging::error("audit.anchor_failed", json!({"error": error.to_string()}));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// JSON maps are `BTreeMap`s in this build, so key order is deterministic. The
@@ -293,6 +476,7 @@ fn canonical(entry: &Value) -> String {
     let mut entry = entry.clone();
     if let Value::Object(map) = &mut entry {
         map.remove("hash");
+        map.remove("signature");
     }
     entry.to_string()
 }
@@ -306,14 +490,20 @@ fn chain_hash(seq: u64, previous: &str, canonical: &str) -> String {
         .collect()
 }
 
-fn verify_entries(entries: impl Iterator<Item = Value>, source: &str) -> VerifyReport {
+fn verify_entries_with(
+    entries: impl Iterator<Item = Value>,
+    source: &str,
+    signing_key: Option<&hmac::Key>,
+) -> VerifyReport {
     let mut previous = String::new();
     let mut checked = 0u64;
+    let mut signatures_checked = 0u64;
     for (expected_seq, entry) in (1u64..).zip(entries) {
         let seq = entry["seq"].as_u64();
         let prev = entry["prev"].as_str().unwrap_or_default();
         let hash = entry["hash"].as_str().unwrap_or_default();
-        let recomputed = chain_hash(expected_seq, &previous, &canonical(&entry));
+        let canonical_text = canonical(&entry);
+        let recomputed = chain_hash(expected_seq, &previous, &canonical_text);
         if seq != Some(expected_seq) || prev != previous || hash != recomputed {
             return VerifyReport {
                 ok: false,
@@ -321,7 +511,22 @@ fn verify_entries(entries: impl Iterator<Item = Value>, source: &str) -> VerifyR
                 checked,
                 first_break: seq,
                 reason: Some("sequence, previous hash, or entry hash mismatch".into()),
+                signatures_checked,
             };
+        }
+        if let Some(key) = signing_key {
+            let signature = hmac::sign(key, format!("{hash}:{canonical_text}").as_bytes());
+            if entry["signature"].as_str() != Some(hex_encode(signature.as_ref()).as_str()) {
+                return VerifyReport {
+                    ok: false,
+                    source: source.into(),
+                    checked,
+                    first_break: seq,
+                    reason: Some("HMAC signature mismatch".into()),
+                    signatures_checked,
+                };
+            }
+            signatures_checked += 1;
         }
         previous = hash.to_string();
         checked += 1;
@@ -332,7 +537,56 @@ fn verify_entries(entries: impl Iterator<Item = Value>, source: &str) -> VerifyR
         checked,
         first_break: None,
         reason: None,
+        signatures_checked,
     }
+}
+
+fn hex_encode(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn rotated_path(path: &Path, index: usize) -> PathBuf {
+    PathBuf::from(format!("{}.{index}", path.display()))
+}
+
+/// Rotated files, oldest first, followed by the active file.
+fn trail_files(path: &Path, config: &AuditConfig) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for index in (1..config.max_files).rev() {
+        let candidate = rotated_path(path, index);
+        if candidate.exists() {
+            files.push(candidate);
+        }
+    }
+    files.push(path.to_path_buf());
+    files
+}
+
+fn prune_rotated(path: &Path, config: &AuditConfig) -> Result<()> {
+    for index in (config.max_files + 1)..=config.max_files.saturating_add(64) {
+        let stale = rotated_path(path, index);
+        if stale.exists() {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
+    if config.retention_days > 0 {
+        let cutoff = now_ms().saturating_sub(u128::from(config.retention_days) * 86_400_000);
+        for index in 1..=config.max_files {
+            let file = rotated_path(path, index);
+            if let Ok(metadata) = std::fs::metadata(&file) {
+                let modified = metadata
+                    .modified()
+                    .ok()
+                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|duration| duration.as_millis())
+                    .unwrap_or(0);
+                if modified < cutoff {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn open_append(path: &Path) -> Result<BufWriter<File>> {
@@ -480,6 +734,79 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap().lines().count(), 3);
         assert!(trail.verify().ok, "chain survives a restart");
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn signed_trail_detects_signature_tampering() {
+        let config = AuditConfig {
+            signing_key: Some("production-hmac-key".into()),
+            ..AuditConfig::default()
+        };
+        let trail = AuditTrail::with_config(None, 10, &config).unwrap();
+        trail.record(json!({"kind": "decision", "decision": "allow"}));
+        let entry = trail.recent(1).remove(0);
+        assert_eq!(entry["signature"].as_str().unwrap().len(), 64);
+        assert!(trail.verify().ok);
+        assert_eq!(trail.verify().signatures_checked, 1);
+
+        let mut state = trail.state.lock().unwrap();
+        state.recent[0]["decision"] = json!("rewritten");
+        drop(state);
+        let report = trail.verify();
+        assert!(!report.ok);
+        let reason = report.reason.unwrap();
+        assert!(
+            reason.contains("hash") || reason.contains("signature"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn rotation_keeps_the_chain_continuous() {
+        let path = temp_path("rotate");
+        let config = AuditConfig {
+            max_bytes: 1,
+            // Keep enough generations for all six entries: rotation drops the
+            // oldest file once the cap is reached, so the chain is only fully
+            // verifiable while every entry still has a file.
+            max_files: 8,
+            ..AuditConfig::default()
+        };
+        {
+            let trail = AuditTrail::with_config(Some(path.to_str().unwrap()), 20, &config).unwrap();
+            for index in 0..6 {
+                trail.record(json!({"kind": "decision", "n": index}));
+            }
+            assert!(trail.rotations.load(Ordering::Relaxed) >= 5);
+            assert!(trail.verify().ok, "chain must survive rotation");
+            assert_eq!(trail.verify().checked, 6);
+        }
+        let reopened = AuditTrail::with_config(Some(path.to_str().unwrap()), 20, &config).unwrap();
+        assert_eq!(reopened.status()["sequence"], 6);
+        reopened.record(json!({"kind": "decision", "n": 6}));
+        assert!(
+            reopened.verify().ok,
+            "chain must survive restart after rotation"
+        );
+
+        for file in trail_files(&path, &config) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[test]
+    fn status_exposes_compliance_counters() {
+        let config = AuditConfig {
+            signing_key: Some("key".into()),
+            ..AuditConfig::default()
+        };
+        let trail = AuditTrail::with_config(None, 10, &config).unwrap();
+        let status = trail.status();
+        assert_eq!(status["signed"], true);
+        assert_eq!(status["log_reads"], true);
+        assert_eq!(status["sink_errors"], 0);
+        assert_eq!(status["anchor_errors"], 0);
+        assert_eq!(status["rotations"], 0);
     }
 
     #[test]

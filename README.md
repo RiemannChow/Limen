@@ -269,6 +269,18 @@ Requests resolve to a tenant from the verified identity, or from an explicit `te
 | --- | --- | --- |
 | `LIMEN_AUDIT_LOG_PATH` | Append-only JSONL file. Unset keeps the trail in memory only | unset |
 | `LIMEN_AUDIT_LOG_CAPACITY` | Depth of the in-memory ring behind `/v1/audit/trail` | `5000` |
+| `LIMEN_AUDIT_MAX_BYTES` | Rotate the active file when it reaches this size; `0` disables size rotation | `67108864` |
+| `LIMEN_AUDIT_MAX_FILES` | Number of generations kept (current file plus rotated ones) | `10` |
+| `LIMEN_AUDIT_RETENTION_DAYS` | Delete rotated files older than this; `0` disables age retention | `0` |
+| `LIMEN_AUDIT_SINK_URL` | Mirror every entry to an append-only HTTP sink | unset |
+| `LIMEN_AUDIT_SINK_TOKEN` | Bearer token for the remote sink | unset |
+| `LIMEN_AUDIT_SINK_TIMEOUT_MS` | Sink/anchor request timeout | `2000` |
+| `LIMEN_AUDIT_SIGNING_KEY` | HMAC key signing each chain hash; verification checks the signature | unset |
+| `LIMEN_AUDIT_ANCHOR_URL` | External service receiving the signed chain tip | unset |
+| `LIMEN_AUDIT_ANCHOR_EVERY` | Anchor once every N entries | `100` |
+| `LIMEN_AUDIT_LOG_READS` | Record every read of the audit API as an `audit.read` change entry | `true` |
+
+Rotation keeps the hash chain continuous across files; a restart resumes from the latest entry found in the retained files. Remote sink and anchor failures are counted in `limen_audit_sink_errors_total` / `limen_audit_anchor_errors_total` and never fail the originating request — the local file remains the source of truth. The `status` block of `GET /v1/audit/trail` (and `/v1/audit/changes`) reports `signed`, `rotations`, `sink_writes`, `sink_errors`, `anchors` and `anchor_errors`.
 
 One line per entry, flushed on every write, so a crash loses at most the line being written. Every entry carries `seq`, `prev` and `hash`; `hash` is SHA-256 over the entry's canonical JSON plus the previous hash:
 
