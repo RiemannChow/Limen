@@ -159,6 +159,7 @@ mod tests {
             replicas: 2,
             shared_path: Some(path.to_string_lossy().to_string()),
             lock_timeout_ms: 1_000,
+            ..StateConfig::default()
         };
         let shared = SharedState::new(&config).unwrap();
         let limits = BTreeMap::from([(

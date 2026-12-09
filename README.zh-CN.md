@@ -273,6 +273,34 @@ curl -s http://127.0.0.1:8080/v1/version | jq
 
 它只允许 operator 调用：安全姿态的形状（有几个凭据、哪些路径公开、审计签名是否开启）本身就是敏感信息，即使不返回任何 token。用它确认"我的环境变量到底有没有生效"，不必去翻进程环境。
 
+### 共享状态是一个有生命周期的文件
+
+多副本部署把 `state.shared_path` 指向共享卷上的 JSON 快照。每次变更先抢锁文件、重读快照、应用改动、原子 rename 写回，所以两个副本不会交错写入。整套机制就这些——不需要 Redis，也不需要多一个"出事要打电话叫醒人"的服务。
+
+里面有两样东西没人管就会无限增长，而其中一个失败模式比增长更糟：
+
+- **幂等键**带插入时间，超过 `state.idempotency_ttl_ms`（默认 1 小时，`0` 表示永不过期）即失效。查找走 map 而不是线性扫列表，所以重放保护不会随运行时长变慢。硬上限 `state.max_idempotency_keys`（默认 10 万）会优先淘汰最旧的。旧版本写出的快照是纯字符串数组，读取时会被识别、标记为"远古"，在下一次清理时过期，而不是永久保留。
+- **解析不了快照时绝不覆盖它。** 以前读失败会回退成空默认值，下一次写入就把空状态落盘——一个被截断的文件会静默清空所有预算。现在的行为是：请求用进程内最后一份好数据裁决，文件原样留给运维排查，副本报告 degraded。
+
+```bash
+export LIMEN_STATE_IDEMPOTENCY_TTL_MS=3600000
+export LIMEN_STATE_MAX_IDEMPOTENCY_KEYS=100000
+curl -s http://127.0.0.1:8080/v1/state | jq
+# {"backend":"shared-file","path":"/shared/state.json","degraded":false,"entries":412,
+#  "idempotency_keys":380,"bytes":48213,"write_errors":0,"read_errors":0,"pruned":31,...}
+```
+
+同样的数字也导出为指标，让这个文件不再是"看不见的文件"：
+
+| 指标 | 含义 |
+| --- | --- |
+| `limen_state_write_errors_total` | 写失败次数；每一次都意味着有一笔扣减没落盘 |
+| `limen_state_read_errors_total` | 读失败次数；degraded 就绪状态的触发点 |
+| `limen_state_pruned_total` | 因 TTL 或上限被淘汰的键数 |
+| `limen_state_entries` / `limen_state_idempotency_keys` | 快照条目数 |
+| `limen_state_bytes` | 磁盘上的快照大小 |
+| `limen_state_degraded` | 最近一次访问失败时为 `1` |
+
 ## 延迟分位数
 
 以前 `/metrics` 只有 counter，P99 根本算不出来。`limen_http_request_duration_ms` 现在是 Prometheus 直方图，13 个固定桶（1、2、5、10、25、50、100、250、500、1000、2500、5000、10000 ms）加隐式的 `+Inf`，每个序列还带 `_sum` / `_count`：
