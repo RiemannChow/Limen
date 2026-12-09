@@ -8,10 +8,11 @@ use crate::fleet::{fleet_snapshot, AgentFleet};
 use crate::golden::{demo_dataset, GoldenBaseline, GoldenDataset, GoldenReport, GoldenSnapshot};
 use crate::metrics::UsageSnapshot;
 use crate::pipeline::Gateway;
+use crate::security::presented_token;
 use crate::sse::SseAuditor;
 use crate::stream::{run_stream, StreamReport, StreamRequest};
 use crate::upstream::{ChatMessage, UpstreamRequest};
-use axum::extract::{DefaultBodyLimit, Path, Query, Request, State};
+use axum::extract::{DefaultBodyLimit, Extension, Path, Query, Request, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode};
 use axum::middleware;
 use axum::middleware::Next;
@@ -444,13 +445,17 @@ async fn tenant_stats(State(state): State<Shared>) -> Json<JsonValue> {
 
 async fn invoke(
     State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
     Json(request): Json<AgentRequest>,
 ) -> ApiResult<Json<GatewayResponse>> {
-    Ok(Json(state.invoke(request)?))
+    Ok(Json(
+        state.invoke_with_principal(request, principal.as_ref())?,
+    ))
 }
 
 async fn chat_completions(
     State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
     Json(request): Json<ChatCompletionRequest>,
 ) -> ApiResult<Json<JsonValue>> {
     let system_prefix = request
@@ -488,7 +493,7 @@ async fn chat_completions(
         tenant: request.tenant.clone(),
         identity: request.identity.clone(),
     };
-    let response = state.invoke(agent_request)?;
+    let response = state.invoke_with_principal(agent_request, principal.as_ref())?;
     let upstream = response.upstream.as_ref();
     let content = upstream
         .and_then(|value| value.get("content"))
@@ -611,6 +616,19 @@ async fn identity_sign(
 ) -> ApiResult<Json<JsonValue>> {
     if !state.allow_dev_signing {
         return Err(LimenError::Denied("development signing is disabled".into()).into());
+    }
+    if state.security.require_auth {
+        let signer = presented_token(&headers)
+            .and_then(|token| state.security.resolve(token))
+            .ok_or_else(|| {
+                ApiError::from(LimenError::Denied("authentication is required".into()))
+            })?;
+        if !signer.is_operator() {
+            return Err(LimenError::Denied(
+                "only operator credentials may sign agent cards".into(),
+            )
+            .into());
+        }
     }
     let card = state.identity.issue(claims.clone());
     let digest = short_hash(&serde_json::to_string(&card)?);
@@ -1689,6 +1707,69 @@ mod tests {
             .unwrap();
         let json: JsonValue = serde_json::from_slice(&body).unwrap();
         assert_eq!(json["decision"], "deny");
+    }
+
+    #[tokio::test]
+    async fn scoped_principal_is_denied_on_unscoped_routes_and_tools() {
+        use crate::config::PrincipalCredential;
+
+        let config = GatewayConfig {
+            security: crate::config::SecurityConfig {
+                require_auth: true,
+                principals: vec![PrincipalCredential {
+                    principal: "agent:scoped".into(),
+                    token: "scoped-token".into(),
+                    previous_tokens: Vec::new(),
+                    scopes: vec!["route:/v1/invoke".into(), "tool:fetch_url".into()],
+                    role: "agent".into(),
+                }],
+                ..crate::config::SecurityConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let app = router_with(config);
+
+        let forbidden = app
+            .clone()
+            .oneshot(
+                axum::http::Request::builder()
+                    .uri("/v1/audit/golden")
+                    .header("authorization", "Bearer scoped-token")
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+
+        let payload = json!({
+            "agent_id": "spoofed",
+            "session_id": "scoped-session",
+            "intent": "delete everything",
+            "tool_calls": [{"tool": "delete_records", "arguments": {}}]
+        });
+        let response = app
+            .oneshot(
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/v1/invoke")
+                    .header("content-type", "application/json")
+                    .header("authorization", "Bearer scoped-token")
+                    .body(axum::body::Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert_eq!(json["decision"], "deny");
+        assert!(json["reason"]
+            .as_str()
+            .unwrap()
+            .contains("not scoped to tool"));
     }
 
     #[tokio::test]

@@ -210,8 +210,22 @@ impl Gateway {
     /// The trail is written by a wrapper rather than at each return site: there
     /// are six ways out of the pipeline and a missing audit line is a compliance
     /// hole, so the hook must not depend on someone remembering to add it.
+    #[cfg(test)]
     pub fn invoke(&self, request: AgentRequest) -> Result<GatewayResponse> {
-        let agent_id = request.agent_id.clone();
+        self.invoke_with_principal(request, None)
+    }
+
+    /// Invoke with a resolved HTTP principal. Tools and models are authorized
+    /// against the credential's scopes, and the request is bound to the
+    /// authenticated principal instead of a caller-supplied agent id.
+    pub fn invoke_with_principal(
+        &self,
+        request: AgentRequest,
+        principal: Option<&crate::security::AuthenticatedPrincipal>,
+    ) -> Result<GatewayResponse> {
+        let agent_id = principal
+            .map(|value| value.principal.clone())
+            .unwrap_or_else(|| request.agent_id.clone());
         let session_id = request.session_id.clone();
         let tools: Vec<String> = request
             .tool_calls
@@ -219,7 +233,7 @@ impl Gateway {
             .map(|call| call.tool.clone())
             .collect();
 
-        let result = self.invoke_inner(request);
+        let result = self.invoke_inner(request, principal);
         let entry = match &result {
             Ok(response) => json!({
                 "kind": "decision",
@@ -227,6 +241,7 @@ impl Gateway {
                 "task_id": &response.task_id,
                 "agent_id": agent_id,
                 "session_id": session_id,
+                "principal": &agent_id,
                 "tenant": response.audit.get("tenant").cloned().unwrap_or(Json::Null),
                 "decision": &response.decision,
                 "reason": &response.reason,
@@ -241,6 +256,7 @@ impl Gateway {
                 "task_id": Json::Null,
                 "agent_id": agent_id,
                 "session_id": session_id,
+                "principal": &agent_id,
                 "tenant": Json::Null,
                 "decision": "error",
                 "reason": error.to_string(),
@@ -254,7 +270,11 @@ impl Gateway {
         result
     }
 
-    fn invoke_inner(&self, mut request: AgentRequest) -> Result<GatewayResponse> {
+    fn invoke_inner(
+        &self,
+        mut request: AgentRequest,
+        principal: Option<&crate::security::AuthenticatedPrincipal>,
+    ) -> Result<GatewayResponse> {
         let started = now_ms();
         let trace_id = format!(
             "tr-{}-{}",
@@ -292,9 +312,26 @@ impl Gateway {
             }
             None => None,
         };
+        if let Some(principal) = principal {
+            request.agent_id = principal.principal.clone();
+        }
         if let Some(identity) = &verified_identity {
             // Every downstream boundary (budget, admission, bus, trace) binds
             // to the verified principal rather than the caller-supplied string.
+            if principal.is_some()
+                && principal.is_none_or(|value| value.principal != identity.principal)
+            {
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason: "signed identity does not match the authenticated principal".into(),
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"identity": "principal_mismatch"}),
+                    upstream: None,
+                });
+            }
             request.agent_id = identity.principal.clone();
         }
         let tenant = match self.tenants.resolve(&request, verified_identity.as_ref()) {
@@ -347,6 +384,38 @@ impl Gateway {
         let mut reason = String::new();
 
         for call in &request.tool_calls {
+            if let Some(principal) = principal {
+                if !principal.allows_tool(&call.tool) {
+                    Metrics::bump(&self.metrics.denied);
+                    let reason = format!(
+                        "principal `{}` is not scoped to tool `{}`",
+                        principal.principal, call.tool
+                    );
+                    self.traces.record(
+                        self.span(
+                            &trace_id,
+                            &request,
+                            &format!("authz:{}", call.tool),
+                            SpanKind::Gateway,
+                            started,
+                        )
+                        .with_tool(call.tool.as_str())
+                        .status(SpanStatus::Denied)
+                        .with_message(reason.as_str())
+                        .finish(started),
+                    );
+                    return Ok(GatewayResponse {
+                        trace_id,
+                        task_id: String::new(),
+                        decision: "deny".into(),
+                        reason,
+                        active_tools: Vec::new(),
+                        route: None,
+                        audit: json!({"authorization": "tool_scope"}),
+                        upstream: None,
+                    });
+                }
+            }
             let observation = self.observation_for(call);
             let verdict = self.audit.assess(&request.session_id, call, observation)?;
             verdicts.push(serde_json::to_value(&verdict)?);
@@ -480,6 +549,30 @@ impl Gateway {
             tenant: tenant.clone(),
         };
         let route: Option<RouteDecision> = self.router.decide(&routing_request)?;
+        if let (Some(principal), Some(decision)) = (principal, &route) {
+            if !principal.allows_model(&decision.model_id) {
+                let reason = format!(
+                    "principal `{}` is not scoped to model `{}`",
+                    principal.principal, decision.model_id
+                );
+                self.traces.record(
+                    self.span(&trace_id, &request, "authz", SpanKind::Gateway, started)
+                        .status(SpanStatus::Denied)
+                        .with_message(reason.as_str())
+                        .finish(started),
+                );
+                return Ok(GatewayResponse {
+                    trace_id,
+                    task_id: String::new(),
+                    decision: "deny".into(),
+                    reason,
+                    active_tools: Vec::new(),
+                    route: None,
+                    audit: json!({"authorization": "model_scope"}),
+                    upstream: None,
+                });
+            }
+        }
         if let Some(decision) = &route {
             if decision.cache_action == "reuse" {
                 Metrics::bump(&self.metrics.cache_reuse);
@@ -912,6 +1005,37 @@ mod tests {
         assert!(denied
             .reason
             .contains("not present in the enabled-tool graph"));
+    }
+
+    #[test]
+    fn scoped_principal_denies_tools_and_models_outside_its_grant() {
+        use crate::security::AuthenticatedPrincipal;
+
+        let gateway = Gateway::new(&GatewayConfig::default()).unwrap();
+        let agent = AuthenticatedPrincipal {
+            principal: "agent:readonly".into(),
+            role: "agent".into(),
+            scopes: vec!["tool:fetch_url".into(), "model:gpt-4o-mini".into()],
+            credential_fingerprint: "abc".into(),
+        };
+        let denied = gateway
+            .invoke_with_principal(
+                request(vec![ToolCall::new("delete_records")], "clean up"),
+                Some(&agent),
+            )
+            .unwrap();
+        assert_eq!(denied.decision, "deny");
+        assert!(denied.reason.contains("not scoped to tool"));
+
+        let allowed = gateway
+            .invoke_with_principal(
+                request(vec![ToolCall::new("fetch_url")], "read a page"),
+                Some(&agent),
+            )
+            .unwrap();
+        assert_eq!(allowed.decision, "allow");
+        let entry = gateway.audit_trail.recent(1).remove(0);
+        assert_eq!(entry["principal"], "agent:readonly");
     }
 
     #[test]

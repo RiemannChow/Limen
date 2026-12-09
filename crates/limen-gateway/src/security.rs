@@ -29,7 +29,7 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use crate::config::SecurityConfig;
+use crate::config::{PrincipalCredential, SecurityConfig};
 use crate::pipeline::Gateway;
 
 /// Routes reachable without a credential: liveness, readiness, metrics, and the
@@ -38,6 +38,49 @@ pub const DEFAULT_PUBLIC_PATHS: [&str; 5] = ["/", "/console", "/healthz", "/read
 
 /// Header accepted in addition to `Authorization: Bearer <token>`.
 pub const TOKEN_HEADER: &str = "x-limen-token";
+
+/// The authenticated caller resolved from a bearer credential.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AuthenticatedPrincipal {
+    pub principal: String,
+    pub role: String,
+    pub scopes: Vec<String>,
+    /// Fingerprint of the token that was actually presented, for audit only.
+    pub credential_fingerprint: String,
+}
+
+impl AuthenticatedPrincipal {
+    pub fn is_operator(&self) -> bool {
+        self.role == "operator"
+    }
+
+    pub fn allows(&self, scope: &str) -> bool {
+        if self.is_operator() {
+            return true;
+        }
+        self.scopes.iter().any(|granted| {
+            if granted == "*" || granted == scope {
+                true
+            } else if let Some(prefix) = granted.strip_suffix('*') {
+                scope.starts_with(prefix)
+            } else {
+                false
+            }
+        })
+    }
+
+    pub fn allows_tool(&self, tool: &str) -> bool {
+        self.allows(&format!("tool:{tool}")) || self.allows("tool:*")
+    }
+
+    pub fn allows_route(&self, route: &str) -> bool {
+        self.allows(&format!("route:{route}")) || self.allows("route:*")
+    }
+
+    pub fn allows_model(&self, model: &str) -> bool {
+        self.allows(&format!("model:{model}")) || self.allows("model:*")
+    }
+}
 
 /// Resolved security settings plus the live rate-limiter state.
 ///
@@ -50,7 +93,38 @@ pub struct SecurityPolicy {
     pub max_body_bytes: usize,
     pub max_concurrency: usize,
     tokens: Vec<String>,
+    credentials: Vec<Credential>,
     limiter: Option<RateLimiter>,
+}
+
+#[derive(Debug, Clone)]
+struct Credential {
+    principal: String,
+    role: String,
+    scopes: Vec<String>,
+    tokens: Vec<String>,
+}
+
+impl Credential {
+    fn from_config(config: &PrincipalCredential) -> Self {
+        let mut tokens = vec![config.token.trim().to_string()];
+        tokens.extend(
+            config
+                .previous_tokens
+                .iter()
+                .map(|token| token.trim().to_string()),
+        );
+        Self {
+            principal: config.principal.trim().to_string(),
+            role: config.role.trim().to_string(),
+            scopes: config
+                .scopes
+                .iter()
+                .map(|scope| scope.trim().to_string())
+                .collect(),
+            tokens,
+        }
+    }
 }
 
 impl SecurityPolicy {
@@ -60,6 +134,11 @@ impl SecurityPolicy {
             .iter()
             .map(|token| token.trim().to_string())
             .filter(|token| !token.is_empty())
+            .collect();
+        let credentials = config
+            .principals
+            .iter()
+            .map(Credential::from_config)
             .collect();
         let limiter = if config.rate_limit_rps == 0 {
             None
@@ -78,6 +157,7 @@ impl SecurityPolicy {
             max_body_bytes: config.max_body_bytes,
             max_concurrency: config.max_concurrency,
             tokens,
+            credentials,
             limiter,
         }
     }
@@ -96,17 +176,45 @@ impl SecurityPolicy {
 
     /// Constant-time membership test over the configured credentials.
     pub fn accepts(&self, presented: &str) -> bool {
+        self.resolve(presented).is_some()
+    }
+
+    /// Resolve a presented token to its principal. Legacy tokens map to an
+    /// unscoped `token:<fingerprint>` identity so old deployments keep working;
+    /// named credentials carry role and scopes.
+    pub fn resolve(&self, presented: &str) -> Option<AuthenticatedPrincipal> {
         let presented = presented.trim();
         if presented.is_empty() {
-            return false;
+            return None;
         }
-        // Fold every comparison so the response time does not reveal which
-        // token matched or how far down the list the match was.
         let mut matched = false;
+        let mut found = None;
         for token in &self.tokens {
             matched |= constant_time_eq(token.as_bytes(), presented.as_bytes());
         }
-        matched
+        if matched {
+            found = Some(AuthenticatedPrincipal {
+                principal: format!("token:{}", token_fingerprint(presented)),
+                role: "agent".into(),
+                scopes: vec!["*".into()],
+                credential_fingerprint: token_fingerprint(presented),
+            });
+        }
+        for credential in &self.credentials {
+            let mut credential_match = false;
+            for token in &credential.tokens {
+                credential_match |= constant_time_eq(token.as_bytes(), presented.as_bytes());
+            }
+            if credential_match {
+                found = Some(AuthenticatedPrincipal {
+                    principal: credential.principal.clone(),
+                    role: credential.role.clone(),
+                    scopes: credential.scopes.clone(),
+                    credential_fingerprint: token_fingerprint(presented),
+                });
+            }
+        }
+        found
     }
 
     /// Consume one unit of rate budget. Always true when no limit is set.
@@ -138,11 +246,16 @@ fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
 /// token may still be fingerprinted, but is explicitly marked unauthenticated.
 pub fn audit_actor(policy: &SecurityPolicy, headers: &HeaderMap) -> Value {
     match presented_token(headers) {
-        Some(token) if !policy.require_auth || policy.accepts(token) => json!({
-            "kind": "credential",
-            "fingerprint": token_fingerprint(token),
-            "authenticated": policy.require_auth,
-        }),
+        Some(token) if !policy.require_auth || policy.accepts(token) => {
+            let principal = policy.resolve(token);
+            json!({
+                "kind": "credential",
+                "fingerprint": token_fingerprint(token),
+                "authenticated": policy.require_auth,
+                "principal": principal.as_ref().map(|value| &value.principal),
+                "role": principal.as_ref().map(|value| &value.role),
+            })
+        }
         _ => json!({
             "kind": "anonymous",
             "authenticated": false,
@@ -233,16 +346,23 @@ impl RateLimiter {
 /// Reject requests without a valid credential. Public paths pass through.
 pub async fn require_token(
     State(gateway): State<Arc<Gateway>>,
-    request: Request,
+    mut request: Request,
     next: Next,
 ) -> Response {
     let policy = &gateway.security;
-    if !policy.require_auth || policy.is_public(request.uri().path()) {
+    let path = request.uri().path().to_string();
+    let principal = presented_token(request.headers()).and_then(|token| policy.resolve(token));
+    if !policy.require_auth || policy.is_public(&path) {
+        request.extensions_mut().insert(principal);
         return next.run(request).await;
     }
-    match presented_token(request.headers()) {
-        Some(token) if policy.accepts(token) => next.run(request).await,
-        _ => {
+    match principal {
+        Some(principal) if principal.allows_route(&path) => {
+            request.extensions_mut().insert(Some(principal));
+            next.run(request).await
+        }
+        Some(_) => forbidden(),
+        None => {
             gateway
                 .metrics
                 .auth_failures
@@ -250,6 +370,14 @@ pub async fn require_token(
             unauthorized()
         }
     }
+}
+
+fn forbidden() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        Json(json!({"error": "credential is not allowed to use this route"})),
+    )
+        .into_response()
 }
 
 /// Reject requests once the process-wide rate budget is exhausted.
@@ -403,6 +531,77 @@ mod tests {
         let anonymous = audit_actor(&policy, &headers);
         assert_eq!(anonymous["kind"], "anonymous");
         assert_eq!(anonymous["authenticated"], false);
+    }
+
+    #[test]
+    fn named_principals_resolve_scopes_and_rotated_tokens() {
+        let config = SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:seek".into(),
+                token: "new-token".into(),
+                previous_tokens: vec!["old-token".into()],
+                scopes: vec!["tool:fetch_url".into(), "model:gpt-*".into()],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        let policy = policy(config);
+        for token in ["new-token", "old-token"] {
+            let principal = policy.resolve(token).unwrap();
+            assert_eq!(principal.principal, "agent:seek");
+            assert!(principal.allows_tool("fetch_url"));
+            assert!(!principal.allows_tool("delete_records"));
+            assert!(principal.allows_model("gpt-4o-mini"));
+            assert!(!principal.allows_model("qwen-plus"));
+            assert!(!principal.allows_route("/v1/audit/golden"));
+            assert!(!principal.is_operator());
+        }
+        assert!(policy.resolve("retired-token").is_none());
+    }
+
+    #[test]
+    fn operator_principals_bypass_narrow_scopes() {
+        let config = SecurityConfig {
+            principals: vec![PrincipalCredential {
+                principal: "human:alice".into(),
+                token: "operator-token".into(),
+                previous_tokens: Vec::new(),
+                scopes: Vec::new(),
+                role: "operator".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        let principal = policy(config).resolve("operator-token").unwrap();
+        assert!(principal.is_operator());
+        assert!(principal.allows_tool("wire_transfer"));
+        assert!(principal.allows_route("/v1/audit/golden"));
+        assert!(principal.allows_model("any-model"));
+    }
+
+    #[test]
+    fn audit_actor_names_the_resolved_principal() {
+        let config = SecurityConfig {
+            require_auth: true,
+            principals: vec![PrincipalCredential {
+                principal: "agent:seek".into(),
+                token: "named-token".into(),
+                previous_tokens: Vec::new(),
+                scopes: vec![],
+                role: "agent".into(),
+            }],
+            ..SecurityConfig::default()
+        };
+        let policy = policy(config);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer named-token"),
+        );
+        let actor = audit_actor(&policy, &headers);
+        assert_eq!(actor["principal"], "agent:seek");
+        assert_eq!(actor["role"], "agent");
+        assert!(!actor.to_string().contains("named-token"));
     }
 
     #[test]

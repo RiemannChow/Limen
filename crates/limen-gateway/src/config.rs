@@ -63,6 +63,32 @@ impl Default for IdentityConfig {
     }
 }
 
+/// A token bound to a real principal and a set of narrow scopes.
+///
+/// Tokens are never logged. `previous_tokens` supports rotation: both the old
+/// and new credential remain valid until the old one is removed from config,
+/// while all audit records resolve to the same principal.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrincipalCredential {
+    /// Stable principal id, e.g. `agent:seek-react-agent` or `human:alice`.
+    pub principal: String,
+    /// Currently active bearer token.
+    pub token: String,
+    /// Retired-but-accepted tokens during a rotation window.
+    #[serde(default)]
+    pub previous_tokens: Vec<String>,
+    /// Fine-grained permissions: `tool:<name>`, `route:<path>`, `model:<id>`.
+    #[serde(default)]
+    pub scopes: Vec<String>,
+    /// `operator` credentials may sign agent cards; `agent` credentials may not.
+    #[serde(default = "default_agent_role")]
+    pub role: String,
+}
+
+fn default_agent_role() -> String {
+    "agent".to_string()
+}
+
 /// Inbound authentication and admission control.
 ///
 /// `require_auth` defaults to `false` so the local demo keeps working, but
@@ -75,6 +101,9 @@ pub struct SecurityConfig {
     /// Accepted bearer credentials. Compare in constant time; never logged.
     #[serde(default)]
     pub tokens: Vec<String>,
+    /// Named credentials with principal identity and scoped permissions.
+    #[serde(default)]
+    pub principals: Vec<PrincipalCredential>,
     /// Routes reachable without a credential.
     #[serde(default = "default_public_paths")]
     pub public_paths: Vec<String>,
@@ -110,6 +139,7 @@ impl Default for SecurityConfig {
         Self {
             require_auth: false,
             tokens: Vec::new(),
+            principals: Vec::new(),
             public_paths: default_public_paths(),
             max_body_bytes: default_max_body_bytes(),
             max_concurrency: default_max_concurrency(),
@@ -315,6 +345,7 @@ impl GatewayConfig {
     /// | --- | --- |
     /// | `LIMEN_REQUIRE_AUTH` | `security.require_auth` |
     /// | `LIMEN_AUTH_TOKENS` | `security.tokens` (comma separated) |
+    /// | `LIMEN_PRINCIPALS` | `security.principals` (JSON array) |
     /// | `LIMEN_MAX_BODY_BYTES` | `security.max_body_bytes` |
     /// | `LIMEN_MAX_CONCURRENCY` | `security.max_concurrency` |
     /// | `LIMEN_RATE_LIMIT_RPS` | `security.rate_limit_rps` |
@@ -347,6 +378,11 @@ impl GatewayConfig {
                 .map(|token| token.trim().to_string())
                 .filter(|token| !token.is_empty())
                 .collect();
+        }
+        if let Some(value) = get("LIMEN_PRINCIPALS") {
+            self.security.principals = serde_json::from_str(&value).map_err(|error| {
+                LimenError::InvalidInput(format!("LIMEN_PRINCIPALS is not valid JSON: {error}"))
+            })?;
         }
         if let Some(value) = get("LIMEN_MAX_BODY_BYTES") {
             self.security.max_body_bytes = parse_usize("LIMEN_MAX_BODY_BYTES", &value)?;
@@ -520,6 +556,15 @@ impl GatewayConfig {
                 "max_delegation_depth must be > 0".into(),
             ));
         }
+        // Development card issuance must never be reachable on a protected
+        // gateway: it would let any authenticated agent mint its own identity.
+        if self.identity.allow_dev_signing
+            && (self.security.require_auth || self.identity.require_identity)
+        {
+            return Err(LimenError::InvalidInput(
+                "identity.allow_dev_signing cannot be enabled on a protected gateway".into(),
+            ));
+        }
         // Fail closed: the shipped development secret is public knowledge, so
         // enabling identity verification with it would let anyone mint cards.
         if self.identity.require_identity && self.identity.secret == DEFAULT_DEV_SECRET {
@@ -531,10 +576,13 @@ impl GatewayConfig {
         }
         // Fail closed: requiring auth with no credential configured would lock
         // every caller out, and silently allowing them in is worse.
-        if self.security.require_auth && self.security.tokens.is_empty() {
+        if self.security.require_auth
+            && self.security.tokens.is_empty()
+            && self.security.principals.is_empty()
+        {
             return Err(LimenError::InvalidInput(
-                "security.require_auth is on but no tokens are configured; set \
-                 LIMEN_AUTH_TOKENS or security.tokens"
+                "security.require_auth is on but no tokens or principals are configured; set \
+                 LIMEN_AUTH_TOKENS/security.tokens or security.principals"
                     .into(),
             ));
         }
@@ -547,6 +595,37 @@ impl GatewayConfig {
             return Err(LimenError::InvalidInput(
                 "security tokens must not be empty".into(),
             ));
+        }
+        let mut seen_tokens = std::collections::BTreeSet::new();
+        for credential in &self.security.principals {
+            if credential.principal.trim().is_empty()
+                || credential.token.trim().is_empty()
+                || credential.role.trim().is_empty()
+            {
+                return Err(LimenError::InvalidInput(
+                    "principal, token and role must not be empty".into(),
+                ));
+            }
+            if !matches!(credential.role.as_str(), "agent" | "operator") {
+                return Err(LimenError::InvalidInput(format!(
+                    "unknown role `{}` for principal `{}`",
+                    credential.role, credential.principal
+                )));
+            }
+            for token in std::iter::once(&credential.token).chain(credential.previous_tokens.iter())
+            {
+                if token.trim().is_empty() {
+                    return Err(LimenError::InvalidInput(format!(
+                        "empty token for principal `{}`",
+                        credential.principal
+                    )));
+                }
+                if !seen_tokens.insert(token.as_str()) {
+                    return Err(LimenError::InvalidInput(
+                        "a bearer token is configured more than once".into(),
+                    ));
+                }
+            }
         }
         if self.security.max_body_bytes == 0 {
             return Err(LimenError::InvalidInput(
@@ -687,6 +766,64 @@ mod tests {
     }
 
     #[test]
+    fn duplicate_or_unknown_principal_tokens_fail_closed() {
+        let mut config = GatewayConfig {
+            security: SecurityConfig {
+                principals: vec![PrincipalCredential {
+                    principal: "agent:a".into(),
+                    token: "dup".into(),
+                    previous_tokens: vec!["dup".into()],
+                    scopes: vec![],
+                    role: "agent".into(),
+                }],
+                ..SecurityConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("more than once"), "{error}");
+
+        config.security.principals[0].previous_tokens.clear();
+        config.security.principals[0].role = "admin".into();
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("unknown role"), "{error}");
+    }
+
+    #[test]
+    fn dev_signing_cannot_be_enabled_on_a_protected_gateway() {
+        let mut config = GatewayConfig {
+            security: SecurityConfig {
+                require_auth: true,
+                tokens: vec!["token".into()],
+                ..SecurityConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        config.identity.allow_dev_signing = true;
+        let error = config.validate().unwrap_err().to_string();
+        assert!(error.contains("allow_dev_signing"), "{error}");
+    }
+
+    #[test]
+    fn principals_can_supply_authentication_without_legacy_tokens() {
+        let config = GatewayConfig {
+            security: SecurityConfig {
+                require_auth: true,
+                principals: vec![PrincipalCredential {
+                    principal: "human:alice".into(),
+                    token: "t".into(),
+                    previous_tokens: Vec::new(),
+                    scopes: vec!["*".into()],
+                    role: "operator".into(),
+                }],
+                ..SecurityConfig::default()
+            },
+            ..GatewayConfig::default()
+        };
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
     fn golden_gate_validates_its_paths_and_pass_rate() {
         let mut config = GatewayConfig {
             golden_gate: Some(GoldenGateConfig {
@@ -717,7 +854,10 @@ mod tests {
         let mut config = GatewayConfig::default();
         config.security.require_auth = true;
         let error = config.validate().unwrap_err().to_string();
-        assert!(error.contains("no tokens are configured"), "{error}");
+        assert!(
+            error.contains("no tokens or principals are configured"),
+            "{error}"
+        );
     }
 
     #[test]
