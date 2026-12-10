@@ -346,6 +346,7 @@ fn protected_routes() -> Router<Shared> {
         .route("/v1/trace/signals", get(trace_signals))
         .route("/v1/audit/fuzz", post(audit_fuzz))
         .route("/v1/audit/policy", get(audit_policy))
+        .route("/v1/audit/status", get(audit_status))
         .route("/v1/audit/trail", get(audit_trail))
         .route("/v1/audit/verify", get(audit_verify))
         .route("/v1/audit/changes", get(audit_changes))
@@ -890,6 +891,15 @@ async fn trace_signals(State(state): State<Shared>) -> Json<LearningReport> {
 #[derive(Debug, Deserialize)]
 pub struct TrailQuery {
     pub limit: Option<usize>,
+}
+
+/// Compliance counters only: chain tip, rotation count, sink and anchor errors.
+///
+/// Split from `/v1/audit/trail` so a dashboard or an alert can poll the health
+/// of the trail without pulling entries (and without writing an `audit.read`
+/// record for a request that only asked "is it healthy").
+async fn audit_status(State(state): State<Shared>) -> Json<JsonValue> {
+    Json(state.audit_trail.status())
 }
 
 /// Recent decisions from the append-only audit trail, oldest first, plus the
@@ -1575,6 +1585,25 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("lock"));
         let _ = std::fs::remove_file(&audit_path);
+    }
+
+    #[tokio::test]
+    async fn audit_status_reports_compliance_counters_without_entries() {
+        let app = test_router();
+        let response = app.oneshot(get_req("/v1/audit/status")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: JsonValue = serde_json::from_slice(&body).unwrap();
+        assert!(
+            json.get("entries").is_none(),
+            "status must not carry the trail"
+        );
+        for key in ["durable", "written", "write_errors", "signed", "rotations"] {
+            assert!(json.get(key).is_some(), "missing {key}: {json}");
+        }
+        assert_eq!(json["hash_algorithm"], "sha256");
     }
 
     #[tokio::test]

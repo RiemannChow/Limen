@@ -81,6 +81,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/audit/trail?limit=` | Recent audit entries (decisions and changes), plus sink status |
 | `GET` | `/v1/audit/changes?limit=` | State mutations only, with actor, action, target and digest |
 | `GET` | `/v1/audit/verify` | Verify the SHA-256 hash chain; read `ok` in the body |
+| `GET` | `/v1/audit/status` | Chain tip, rotations, sink and anchor errors — counters only, no entries |
 | `POST` | `/v1/cache/simulate` | Joint vs price-first simulation |
 | `GET` | `/v1/cache/compat` | KV compatibility registry stats |
 | `POST` | `/v1/cache/pin` | Pin a prompt prefix to a model |
@@ -301,6 +302,26 @@ The same numbers are exported so the file stops being invisible:
 | `limen_state_bytes` | Snapshot size on disk |
 | `limen_state_degraded` | `1` while the last access failed |
 
+### Operating it
+
+Three files, so nobody has to invent an alert threshold from scratch:
+
+- [`deploy/prometheus/limen-alerts.yaml`](deploy/prometheus/limen-alerts.yaml) — 14 rules across availability, durability and traffic. Every expression uses a metric the gateway actually exports, and every rule carries a `runbook_url` that points at the matching section below.
+- [`deploy/grafana/limen-dashboard.json`](deploy/grafana/limen-dashboard.json) — decisions, latency percentiles, audit durability, snapshot size and settled-vs-estimated cost, with an instance selector.
+- [`docs/runbook.md`](docs/runbook.md) / [`docs/runbook.zh-CN.md`](docs/runbook.zh-CN.md) — what to check in the first five minutes, one playbook per alert, and the routine procedures (rolling restart, rotation, policy change, scaling replicas).
+
+```bash
+# load rules into Prometheus
+rule_files:
+  - /etc/prometheus/limen-alerts.yaml
+
+# import the dashboard
+curl -sS -X POST "$GRAFANA/api/dashboards/db" \
+  -H "authorization: Bearer $GRAFANA_TOKEN" \
+  -H "content-type: application/json" \
+  -d "{\"dashboard\": $(cat deploy/grafana/limen-dashboard.json), \"overwrite\": true}"
+```
+
 ## Latency percentiles
 
 `/metrics` previously had only counters, so a P99 was impossible. `limen_http_request_duration_ms` is now a Prometheus histogram with 13 fixed buckets (1, 2, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000, 10000 ms) plus the implicit `+Inf`, and a `_sum` / `_count` per series:
@@ -442,7 +463,7 @@ These use a synthetic Zipf workload with an intentionally mixed warm-cache state
 - The demo policy and tool graph are intentionally small and readable; they are a starting point, not a production ruleset.
 - The dense side of MCP retrieval is deterministic feature hashing, not a learned embedding. It is dependency-free and swappable; the RRF layer is model-agnostic.
 - The KV simulation uses synthetic Zipf locality and an approximate cost/latency model. Real deployment needs measured prefill rates, migration costs and cache compatibility from your serving stack.
-- The bus journal and the audit trail are append-only JSONL on local disk; audit entries additionally form a SHA-256 hash chain that can be verified through `/v1/audit/verify`. Multi-replica durability and exactly-once delivery are outside this first version; inbound authentication, request limits, secret injection, TLS termination, graceful shutdown and single-node audit durability are covered above.
+- The bus journal and the audit trail are append-only JSONL on local disk; audit entries additionally form a SHA-256 hash chain that can be verified through `/v1/audit/verify`. Budgets, rate-limit buckets and idempotency keys can be shared across replicas through a locked JSON snapshot (`state.shared_path`), which is a file, not a database: it serialises every mutation and rewrites the whole document. Beyond that, exactly-once delivery and cross-replica trace/cache coherence are still outside this version.
 - The trace store is a bounded in-memory ring that evicts the oldest span at capacity. Eviction is O(1) (`VecDeque::pop_front`); it used to be `Vec::remove(0)`, which shifted the whole ring under the write lock on every span once full — 25.6 µs per span at capacity 2000 versus 1.7 µs now.
 - Limen does not proxy an upstream model by default: `/v1/invoke` returns the **decision and delegation** that an upstream adapter can execute. That keeps the control plane testable without credentials. Configure an `upstream` block or use `/v1/chat/completions` and `/v1/upstream/stream` to forward to a real provider.
 - Usage is only as truthful as the provider. Limen settles from the upstream `usage` block when one is returned and falls back to the caller's declared counts otherwise; it does not run a local tokenizer. Cost is computed from `ModelSpec` prices, so a provider whose prices differ from that table will show up as a cost divergence rather than being silently absorbed.

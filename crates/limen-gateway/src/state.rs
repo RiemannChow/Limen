@@ -641,17 +641,30 @@ mod tests {
     #[test]
     fn idempotency_keys_expire_after_the_ttl() {
         let path = temp_path();
+        let ttl_ms = 5_000;
         let config = StateConfig {
             shared_path: Some(path.to_string_lossy().to_string()),
-            // Long enough that the immediate retry below is still inside the
-            // window on a slow CI box, short enough to keep the test quick.
-            idempotency_ttl_ms: 100,
+            idempotency_ttl_ms: ttl_ms,
             ..StateConfig::default()
         };
         let state = SharedState::new(&config).unwrap();
         assert!(state.insert_idempotency_key("replay"));
         assert!(!state.insert_idempotency_key("replay"));
-        std::thread::sleep(std::time::Duration::from_millis(150));
+
+        // Age the stored key instead of sleeping. A wall-clock wait makes the
+        // duplicate assertion above flaky on a loaded CI box, because the key
+        // can expire before the "immediate" retry even runs.
+        let aged = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            - ttl_ms
+            - 1;
+        state.mutate(|data| {
+            if let Some(inserted) = data.idempotency_keys.get_mut("replay") {
+                *inserted = aged;
+            }
+        });
         assert!(
             state.insert_idempotency_key("replay"),
             "an expired key must not block a genuine retry forever"

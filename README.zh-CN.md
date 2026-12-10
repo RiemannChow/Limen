@@ -81,6 +81,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/audit/trail?limit=` | 审计轨迹中的最近条目（决策与变更），以及落盘状态 |
 | `GET` | `/v1/audit/changes?limit=` | 仅状态变更，含操作者、动作、目标与摘要 |
 | `GET` | `/v1/audit/verify` | 验证 SHA-256 哈希链；需读取响应体中的 `ok` |
+| `GET` | `/v1/audit/status` | 链尖、轮转次数、sink 与锚点错误——只有计数，不含条目 |
 | `POST` | `/v1/cache/simulate` | 联合调度 vs 纯比价模拟 |
 | `GET` | `/v1/cache/compat` | KV 兼容性注册表统计 |
 | `POST` | `/v1/cache/pin` | 把某个提示前缀固定到某个模型 |
@@ -301,6 +302,26 @@ curl -s http://127.0.0.1:8080/v1/state | jq
 | `limen_state_bytes` | 磁盘上的快照大小 |
 | `limen_state_degraded` | 最近一次访问失败时为 `1` |
 
+### 怎么运维它
+
+三个文件，省得有人从零开始猜告警阈值：
+
+- [`deploy/prometheus/limen-alerts.yaml`](deploy/prometheus/limen-alerts.yaml) —— 覆盖可用性、持久性、流量的 14 条规则。每条表达式用的都是网关真正导出的指标，每条规则都带 `runbook_url` 指向下面的对应章节。
+- [`deploy/grafana/limen-dashboard.json`](deploy/grafana/limen-dashboard.json) —— 决策分布、延迟分位数、审计持久性、快照体积、结算成本与估算成本对比，带实例筛选。
+- [`docs/runbook.md`](docs/runbook.md) / [`docs/runbook.zh-CN.md`](docs/runbook.zh-CN.md) —— 前五分钟查什么、每条告警怎么处置、以及日常操作（滚动重启、轮换、策略变更、扩副本）。
+
+```bash
+# 把规则挂进 Prometheus
+rule_files:
+  - /etc/prometheus/limen-alerts.yaml
+
+# 导入看板
+curl -sS -X POST "$GRAFANA/api/dashboards/db" \
+  -H "authorization: Bearer $GRAFANA_TOKEN" \
+  -H "content-type: application/json" \
+  -d "{\"dashboard\": $(cat deploy/grafana/limen-dashboard.json), \"overwrite\": true}"
+```
+
 ## 延迟分位数
 
 以前 `/metrics` 只有 counter，P99 根本算不出来。`limen_http_request_duration_ms` 现在是 Prometheus 直方图，13 个固定桶（1、2、5、10、25、50、100、250、500、1000、2500、5000、10000 ms）加隐式的 `+Inf`，每个序列还带 `_sum` / `_count`：
@@ -442,7 +463,7 @@ limen_http_request_duration_ms_count{route="/v1/invoke",status="2xx"} 200
 - demo 策略与工具图刻意做得小而可读，是起点，不是生产规则集。
 - MCP 检索的稠密侧是确定性特征哈希，不是学习出来的 embedding。它零依赖、可替换；RRF 层与具体模型无关。
 - KV 模拟使用合成 Zipf 局部性与近似成本/延迟模型。真实部署需要来自你服务栈的实测预填充速率、迁移成本和缓存兼容性。
-- 总线日志与审计轨迹都是本地磁盘上的 append-only JSONL；审计条目额外组成 SHA-256 哈希链，可通过 `/v1/audit/verify` 验证。多副本持久化与 exactly-once 投递不在这个初版范围内；入站鉴权、请求限额、密钥注入、TLS 终止、优雅关闭与单节点审计落盘已由上面几节覆盖。
+- 总线日志与审计轨迹都是本地磁盘上的 append-only JSONL；审计条目额外组成 SHA-256 哈希链，可通过 `/v1/audit/verify` 验证。预算、限流桶与幂等键可以借助加锁的 JSON 快照（`state.shared_path`）在多副本间共享——它是一个文件，不是数据库：所有变更串行化，且每次都要重写整个文档。除此之外，exactly-once 投递以及 trace/cache 的跨副本一致性仍不在这个版本范围内。
 - trace 存储是有界内存环，满时淘汰最旧的 span。淘汰是 O(1)（`VecDeque::pop_front`）；原来用 `Vec::remove(0)`，一满就在写锁内整体搬移——容量 2000 时每个 span 25.6 µs，现在是 1.7 µs。
 - Limen 默认不代理上游模型：`/v1/invoke` 返回的是上游适配器可以执行的**决策与委派**。这让控制面无需凭据即可测试。配置 `upstream` 块，或使用 `/v1/chat/completions` 与 `/v1/upstream/stream` 转发到真实服务商。
 - 用量的真实性取决于服务商。上游返回 `usage` 块时 Limen 以它结算，否则回退到调用方声明的计数；它不运行本地分词器。成本按 `ModelSpec` 单价计算，所以单价表与服务商不一致时会表现为成本偏离告警，而不是被静默吞掉。

@@ -1,0 +1,205 @@
+# Prometheus alert rules for the Limen gateway.
+#
+# Every expression below uses a metric the gateway actually exports; see
+# `docs/runbook.md` for what to do when one of them fires. Load with:
+#
+#   prometheus --config.file=prometheus.yml   # rule_files: [ "limen-alerts.yaml" ]
+#
+# or mount as a PrometheusRule for the Prometheus Operator.
+groups:
+  - name: limen-availability
+    rules:
+      - alert: LimenDown
+        expr: up{job="limen"} == 0
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Limen instance {{ $labels.instance }} is not scrapeable"
+          description: >-
+            The gateway stopped answering /metrics for two minutes. Check the
+            process and the container restart count before assuming a network
+            problem.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limendown"
+
+      - alert: LimenNotReady
+        expr: limen_state_degraded == 1
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Limen instance {{ $labels.instance }} is degraded"
+          description: >-
+            The shared snapshot could not be read or written. /readyz is
+            returning 503, so the load balancer should already have removed this
+            replica. Budgets and idempotency keys are not being persisted.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limennotready"
+
+  - name: limen-durability
+    rules:
+      - alert: LimenAuditWriteFailures
+        expr: increase(limen_audit_write_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Limen is deciding traffic but not recording it"
+          description: >-
+            Audit writes are failing on {{ $labels.instance }}. The gateway keeps
+            serving by design, which means decisions are being made with no
+            durable record. Treat as a compliance incident, not a performance one.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenauditwritefailures"
+
+      - alert: LimenAuditSinkFailures
+        expr: increase(limen_audit_sink_errors_total[10m]) > 0
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Remote audit sink is rejecting entries"
+          description: >-
+            Entries are still written locally, but the append-only remote copy is
+            behind. Check the sink endpoint and LIMEN_AUDIT_SINK_TOKEN.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenauditsinkfailures"
+
+      - alert: LimenAuditAnchorFailures
+        expr: increase(limen_audit_anchor_errors_total[30m]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "External audit anchor is not accepting chain tips"
+          description: >-
+            The chain is intact locally but the external anchor has not seen a
+            tip, so the "not even an operator could rewrite history" claim is
+            weaker than it looks.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenauditanchorfailures"
+
+      - alert: LimenStateWriteFailures
+        expr: increase(limen_state_write_errors_total[5m]) > 0
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Shared state is not being persisted"
+          description: >-
+            Budget charges and rate-limit tokens are being lost. With more than
+            one replica this means limits are under-enforced; with one replica it
+            means a restart resets spend.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenstatewritefailures"
+
+      - alert: LimenStateFileGrowth
+        expr: limen_state_bytes > 50 * 1024 * 1024
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Shared state snapshot is larger than 50 MiB"
+          description: >-
+            Idempotency keys are outgrowing their cap. Check
+            LIMEN_STATE_MAX_IDEMPOTENCY_KEYS and LIMEN_STATE_IDEMPOTENCY_TTL_MS;
+            every mutation rewrites this file under a lock.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenstatefilegrowth"
+
+  - name: limen-traffic
+    rules:
+      - alert: LimenErrorRateHigh
+        expr: |
+          sum(rate(limen_errors_total[5m])) by (instance)
+            / clamp_min(sum(rate(limen_requests_total[5m])) by (instance), 0.001)
+            > 0.05
+        for: 10m
+        labels:
+          severity: critical
+        annotations:
+          summary: "More than 5% of gateway requests are failing"
+          description: >-
+            Errors are internal failures (5xx paths), not policy denials. Check
+            the upstream provider and the audit/state disks before touching
+            policy.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenerrorratehigh"
+
+      - alert: LimenP99LatencyHigh
+        expr: |
+          histogram_quantile(
+            0.99,
+            sum by (le, instance) (rate(limen_http_request_duration_ms_bucket[5m]))
+          ) > 2500
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "p99 request latency above 2.5s"
+          description: >-
+            The gateway adds policy evaluation and audit writes to the request
+            path. A p99 in seconds usually means a slow upstream, a state lock
+            queue, or an audit volume that is filling.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenp99latencyhigh"
+
+      - alert: LimenAuthFailureSpike
+        expr: sum(rate(limen_auth_failures_total[5m])) by (instance) > 1
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Sustained authentication failures"
+          description: >-
+            Either a client is sending a retired token after a rotation, or
+            someone is probing. Compare with the security.reload audit entries
+            before rotating again.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenauthfailurespike"
+
+      - alert: LimenDenyRateHigh
+        expr: |
+          sum(rate(limen_decisions_total{decision="deny"}[15m])) by (instance)
+            / clamp_min(sum(rate(limen_decisions_total[15m])) by (instance), 0.001)
+            > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "More than half of all turns are being denied"
+          description: >-
+            Usually a policy or tool-graph change that landed with a restart, or
+            one agent sending calls it has no scope for. Check
+            /v1/audit/changes and the fleet view before loosening anything.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limendenyratehigh"
+
+      - alert: LimenCostDivergence
+        expr: increase(limen_cost_divergences_total[30m]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Provider cost differs from the routing estimate"
+          description: >-
+            The settled cost and the estimate disagree beyond
+            LIMEN_COST_ALERT_PCT. Either the price table is stale or the provider
+            changed token accounting; budgets are being charged the settled
+            amount either way.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limencostdivergence"
+
+      - alert: LimenBudgetOverruns
+        expr: increase(limen_budget_overruns_total[30m]) > 0
+        for: 30m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Settled usage exceeded the pre-flight budget check"
+          description: >-
+            A turn was admitted because the estimate fit, then the provider
+            reported more tokens. Agents with tight limits will hit this first.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limenbudgetoverruns"
+
+      - alert: LimenDeadlineExceeded
+        expr: sum(rate(limen_deadline_exceeded_total[15m])) by (instance) > 0.5
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Requests are being cut at their deadline"
+          description: >-
+            Upstream calls are running past `deadline_ms`. The gateway returns a
+            deny and still settles the usage, so cost keeps rising while clients
+            see nothing.
+          runbook_url: "https://github.com/RiemannChow/Limen/blob/main/docs/runbook.md#limendeadlineexceeded"
