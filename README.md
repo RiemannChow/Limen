@@ -45,6 +45,14 @@ In pool mode, send `model: "flash"` to chat completions. Invoke chooses among co
 
 After local retries, HTTP 429, 5xx, transport failures and open circuits advance to the next matching entry. Other 4xx errors stop dispatch. Chat shares its deadline across attempts and reports the winner in `limen.provider`. SSE only switches before the stream opens. A transport retry can duplicate a billable request.
 
+### Scheduling dashboard
+
+Open [Model scheduling](http://localhost:8080/console#schedule). With no pool configured, the optional preview runs entirely in the browser. For a live pool, drag rows or use the arrows to reorder, and toggle providers to change routing for new requests. Changes are audited, apply to one running instance and reset on restart. File edits still require a restart. Enabling a paid destination can incur charges. Enable authentication before exposing the gateway to other users.
+
+The console polls every five seconds. Each provider visit counts once, including local retries in its latency. Open circuits are skipped. SSE measures connection setup only. Expand the last 100 dispatches to inspect individual HTTP attempts. Counters and history are in memory. Set `free: true` only for included usage. The daily UTC estimate uses reported chat input and output tokens at the logical model's configured prices, excluding streams and missing usage. It does not change billing or budgets.
+
+`GET /v1/providers` returns runtime state. POST the current `revision` and a complete ordered `providers` array of `{name, enabled}` objects. Concurrent stale edits are rejected. With authentication enabled both operations require an operator.
+
 ## One request, end to end
 
 ```bash
@@ -90,6 +98,7 @@ The second call is denied even though its own payload is harmless: from that sta
 | `GET` | `/v1/audit/changes?limit=` | State mutations only, with actor, action, target and digest |
 | `GET` | `/v1/audit/verify` | Verify the SHA-256 hash chain; read `ok` in the body |
 | `GET` | `/v1/audit/status` | Chain tip, rotations, sink and anchor errors — counters only, no entries |
+| `GET`, `POST` | `/v1/providers` | Inspect provider health and attempts or change routing priority and switches |
 | `POST` | `/v1/cache/simulate` | Joint vs price-first simulation |
 | `GET` | `/v1/cache/compat` | KV compatibility registry stats |
 | `POST` | `/v1/cache/pin` | Pin a prompt prefix to a model |

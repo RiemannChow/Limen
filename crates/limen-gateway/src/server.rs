@@ -333,6 +333,10 @@ fn protected_routes() -> Router<Shared> {
         .route("/v1/budgets", get(budgets))
         .route("/v1/admission/stats", get(admission_stats))
         .route("/v1/tenants", get(tenant_stats))
+        .route(
+            "/v1/providers",
+            get(provider_dashboard).post(update_providers),
+        )
         .route("/v1/agents", get(agent_fleet))
         .route("/v1/state", get(state_status))
         .route("/v1/identity/config", get(identity_config))
@@ -511,6 +515,46 @@ async fn version(State(state): State<Shared>) -> Json<JsonValue> {
     }))
 }
 
+fn provider_access(
+    state: &Shared,
+    principal: Option<crate::security::AuthenticatedPrincipal>,
+) -> ApiResult<Option<&crate::providers::Pool>> {
+    if state.security.require_auth && !principal.is_some_and(|p| p.is_operator()) {
+        return Err(LimenError::Denied("provider scheduling requires an operator".into()).into());
+    }
+    Ok(state.upstream.as_ref().and_then(|up| up.pool()))
+}
+
+async fn provider_dashboard(
+    State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
+) -> ApiResult<Json<JsonValue>> {
+    Ok(Json(provider_access(&state, principal)?.map_or_else(
+        || json!({"providers":[]}),
+        |pool| pool.snapshot(),
+    )))
+}
+
+async fn update_providers(
+    State(state): State<Shared>,
+    Extension(principal): Extension<Option<crate::security::AuthenticatedPrincipal>>,
+    headers: HeaderMap,
+    Json(edit): Json<crate::providers::Schedule>,
+) -> ApiResult<Json<JsonValue>> {
+    let pool = provider_access(&state, principal)?
+        .ok_or_else(|| LimenError::InvalidInput("no provider pool configured".into()))?;
+    let detail = json!({"schedule":edit,"request":request_context(&headers)});
+    pool.apply(edit)?;
+    state.audit_trail.record_change(
+        change_actor(&state, &headers),
+        "providers.update",
+        "runtime",
+        None,
+        detail,
+    );
+    Ok(Json(pool.snapshot()))
+}
+
 /// Effective configuration, with every secret replaced by a presence marker.
 ///
 /// Operator-only: the shape of the security posture (which paths are public,
@@ -531,7 +575,11 @@ async fn effective_config(
             .into());
         }
     }
-    Ok(Json(state.config().redacted()))
+    let mut config = state.config().redacted();
+    if let Some(pool) = state.upstream.as_ref().and_then(|u| u.pool()) {
+        config["providers"] = pool.snapshot()["providers"].clone();
+    }
+    Ok(Json(config))
 }
 
 /// Rotate credentials on a live gateway.
@@ -1382,6 +1430,23 @@ mod tests {
             ..crate::upstream::UpstreamConfig::default()
         });
         let app = router_with(config);
+
+        for method in ["GET", "POST"] {
+            let reply = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::builder()
+                        .method(method)
+                        .uri("/v1/providers")
+                        .header("authorization", "Bearer agent-secret-token")
+                        .header("content-type", "application/json")
+                        .body(axum::body::Body::from(r#"{"revision":0,"providers":[]}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reply.status(), StatusCode::FORBIDDEN);
+        }
 
         // An agent credential authenticates but must not read the posture.
         let forbidden = app
