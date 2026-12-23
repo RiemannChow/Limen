@@ -1,0 +1,25 @@
+{
+  "models": [{
+    "id": "flash", "provider": "pool", "kv_family": "flash",
+    "input_price_per_mtok": 1.0, "output_price_per_mtok": 2.0,
+    "ttft_base_ms": 200, "prefill_tps": 5000, "max_context": 8192
+  }],
+  "providers": [
+    {
+      "name": "included-quota", "enabled": true,
+      "models": {"flash": "vendor-a/flash"},
+      "api_key_env": "VENDOR_A_KEY",
+      "http": {
+        "endpoint": "https://a.example.com/v1/chat/completions",
+        "max_retries": 0, "timeout_ms": 1500,
+        "breaker_threshold": 1, "breaker_cooldown_ms": 60000
+      }
+    },
+    {
+      "name": "paid-backup", "enabled": false,
+      "models": {"flash": "flash-v1"},
+      "api_key_env": "VENDOR_B_KEY",
+      "http": {"endpoint": "https://b.example.com/v1/chat/completions", "max_retries": 0}
+    }
+  ]
+}

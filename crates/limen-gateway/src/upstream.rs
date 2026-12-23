@@ -47,6 +47,8 @@ pub struct Usage {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct UpstreamResponse {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
     pub id: String,
     pub model: String,
     pub content: String,
@@ -246,7 +248,7 @@ impl HttpUpstream {
                     if (500..600).contains(&code) || code == 429 {
                         continue;
                     }
-                    break;
+                    return Err(LimenError::Storage(last_error));
                 }
                 Err(error) => {
                     last_error = error.to_string();
@@ -258,7 +260,7 @@ impl HttpUpstream {
             self.config.breaker_threshold,
             self.config.breaker_cooldown_ms,
         );
-        Err(LimenError::Storage(format!(
+        Err(LimenError::Capacity(format!(
             "upstream call failed within {timeout_ms}ms: {last_error}"
         )))
     }
@@ -298,11 +300,16 @@ impl Upstream for HttpUpstream {
         let response = match call.send_json(serde_json::to_value(request)?) {
             Ok(response) => response,
             Err(ureq::Error::Status(code, _)) => {
+                if code != 429 && !(500..600).contains(&code) {
+                    return Err(LimenError::Storage(format!(
+                        "upstream stream returned HTTP {code}"
+                    )));
+                }
                 self.breaker.record_failure(
                     self.config.breaker_threshold,
                     self.config.breaker_cooldown_ms,
                 );
-                return Err(LimenError::Storage(format!(
+                return Err(LimenError::Capacity(format!(
                     "upstream stream returned HTTP {code}"
                 )));
             }
@@ -311,7 +318,7 @@ impl Upstream for HttpUpstream {
                     self.config.breaker_threshold,
                     self.config.breaker_cooldown_ms,
                 );
-                return Err(LimenError::Storage(error.to_string()));
+                return Err(LimenError::Capacity(error.to_string()));
             }
         };
         self.breaker.record_success();
@@ -377,6 +384,7 @@ pub fn parse_openai_response(body: &Json) -> Result<UpstreamResponse> {
             .unwrap_or(0),
     };
     Ok(UpstreamResponse {
+        provider: None,
         id,
         model,
         content,
@@ -487,6 +495,7 @@ mod tests {
     fn mock_upstream_returns_configured_response() {
         let upstream = MockUpstream {
             response: UpstreamResponse {
+                provider: None,
                 id: "mock-1".into(),
                 model: "mock-model".into(),
                 content: "ok".into(),

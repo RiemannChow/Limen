@@ -37,6 +37,14 @@ cargo run -p limen-gateway -- serve --listen 127.0.0.1:8080
 cargo run -p limen-gateway -- serve --config examples/config.json
 ```
 
+## 多厂商优先级调度
+
+参考[配置示例](examples/providers.json)，替换示例地址、模型别名、上下文限制和价格，设置已启用厂商对应的环境变量。使用 `cargo run -p limen-gateway -- serve --config examples/providers.json` 启动。配置中 `providers` 和旧版 `upstream` 二选一，调整顺序或开关后重启。
+
+聊天接口传入 `model: "flash"`，调用接口会在有可用厂商的逻辑模型中自动选择。各厂商的 `models` 将逻辑模型名映射到实际模型名。按数组顺序优先使用套餐内额度，示例默认关闭付费备用线路。每个启用的厂商都有可能收到提示词。网关不查询余额，也不保证免费，费用按逻辑模型配置估算。
+
+本地重试结束后，遇到 HTTP 429、5xx、网络故障或熔断会切换到下一条匹配线路，其他 4xx 会终止请求。各次聊天尝试共用一个截止时间，响应中的 `limen.provider` 标明实际厂商。SSE 只在流建立前切换。网络故障后的重试可能重复计费。
+
 ## 一次请求，端到端
 
 ```bash

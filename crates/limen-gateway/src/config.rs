@@ -318,6 +318,8 @@ pub struct GatewayConfig {
     #[serde(default)]
     pub upstream: Option<UpstreamConfig>,
     #[serde(default)]
+    pub providers: Vec<crate::providers::Provider>,
+    #[serde(default)]
     pub budgets: BTreeMap<String, AgentBudget>,
     /// Alert when provider-reported cost differs from the routing estimate by
     /// more than this percentage.
@@ -391,6 +393,7 @@ impl Default for GatewayConfig {
             tools: Vec::new(),
             top_k: default_top_k(),
             upstream: None,
+            providers: Vec::new(),
             budgets: BTreeMap::new(),
             cost_alert_pct: default_cost_alert_pct(),
             cost_alert_min_usd: default_cost_alert_min_usd(),
@@ -746,7 +749,13 @@ impl GatewayConfig {
                 return Err(LimenError::InvalidInput("models must not be empty".into()));
             }
         }
+        crate::providers::validate(&self.providers)?;
         if let Some(upstream) = &self.upstream {
+            if !self.providers.is_empty() {
+                return Err(LimenError::InvalidInput(
+                    "choose either providers or upstream".into(),
+                ));
+            }
             upstream.validate()?;
         }
         if self.identity.secret.is_empty() || self.identity.audience.is_empty() {
@@ -956,7 +965,8 @@ impl GatewayConfig {
                 "timeout_ms": upstream.timeout_ms,
                 "max_retries": upstream.max_retries,
             })),
-            "audit": audit,
+            "providers": self.providers.iter().map(|p| json!({"name":p.name,"enabled":p.enabled,"models":p.models})).collect::<Vec<_>>(),
+        "audit": audit,
             "state": {
                 "replicas": self.state.replicas,
                 "backend": if self.state.shared_path.is_some() { "shared-file" } else { "memory" },

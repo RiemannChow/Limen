@@ -37,6 +37,14 @@ With a custom policy/model/tool set:
 cargo run -p limen-gateway -- serve --config examples/config.json
 ```
 
+## Provider priority
+
+Copy [the provider example](examples/providers.json), replace the illustrative URLs, aliases, model limits and prices, and set the named environment variables for enabled providers. Start with `cargo run -p limen-gateway -- serve --config examples/providers.json`. Use either `providers` or the legacy `upstream`. Restart after edits.
+
+In pool mode, send `model: "flash"` to chat completions. Invoke chooses among covered logical models. Each provider maps logical IDs to remote IDs. Put included quotas first and enable paid fallback only if approved. Each enabled destination may receive the prompt. Limen does not query balances or guarantee free use. Accounting uses logical model prices.
+
+After local retries, HTTP 429, 5xx, transport failures and open circuits advance to the next matching entry. Other 4xx errors stop dispatch. Chat shares its deadline across attempts and reports the winner in `limen.provider`. SSE only switches before the stream opens. A transport retry can duplicate a billable request.
+
 ## One request, end to end
 
 ```bash
