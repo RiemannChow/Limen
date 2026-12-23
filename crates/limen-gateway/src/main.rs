@@ -13,6 +13,7 @@ mod logging;
 mod metrics;
 mod pipeline;
 mod provenance;
+mod providers;
 mod runtime;
 mod security;
 mod server;

@@ -57,6 +57,7 @@ pub struct Gateway {
     /// Wall-clock start time, so `/v1/version` can report a real timestamp
     /// instead of an uptime that an operator has to subtract by hand.
     pub started_at_unix_ms: u128,
+    provider_pool: bool,
     models: Vec<ModelSpec>,
     cost_alert_pct: f64,
     cost_alert_min_usd: f64,
@@ -115,6 +116,9 @@ impl Gateway {
 
     pub fn new(config: &GatewayConfig) -> Result<Self> {
         let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
+            None if !config.providers.is_empty() => {
+                Some(Arc::new(crate::providers::Pool::new(&config.providers)?))
+            }
             Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
             None => None,
         };
@@ -132,7 +136,21 @@ impl Gateway {
         let policy = config.policy();
         let audit = Arc::new(AuditEngine::new(graph.clone(), policy.clone()));
         let cache = CacheStore::new(config.cache_capacity_bytes, config.cache_ttl_ms);
-        let models = config.models();
+        let provider_pool = !config.providers.is_empty();
+        let mut models = config.models();
+        if provider_pool {
+            models.retain(|model| {
+                config
+                    .providers
+                    .iter()
+                    .any(|p| p.enabled && p.models.contains_key(&model.id))
+            });
+            if models.is_empty() {
+                return Err(limen_core::LimenError::InvalidInput(
+                    "no enabled provider covers a configured model".into(),
+                ));
+            }
+        }
         let kv = Arc::new(KvRegistry::default());
         for model in &models {
             kv.register(KvCompatibility {
@@ -219,6 +237,7 @@ impl Gateway {
             top_k: config.top_k,
             config_path: config.source_path.clone(),
             started_at_unix_ms: limen_core::now_ms(),
+            provider_pool,
             models,
             cost_alert_pct: config.cost_alert_pct,
             cost_alert_min_usd: config.cost_alert_min_usd,
@@ -347,6 +366,14 @@ impl Gateway {
         request: AgentRequest,
         principal: Option<&crate::security::AuthenticatedPrincipal>,
     ) -> Result<GatewayResponse> {
+        self.invoke_for_model(request, principal, None)
+    }
+    pub fn invoke_for_model(
+        &self,
+        request: AgentRequest,
+        principal: Option<&crate::security::AuthenticatedPrincipal>,
+        requested: Option<&str>,
+    ) -> Result<GatewayResponse> {
         let agent_id = principal
             .map(|value| value.principal.clone())
             .unwrap_or_else(|| request.agent_id.clone());
@@ -357,7 +384,7 @@ impl Gateway {
             .map(|call| call.tool.clone())
             .collect();
 
-        let result = self.invoke_inner(request, principal);
+        let result = self.invoke_inner(request, principal, requested);
         let entry = match &result {
             Ok(response) => json!({
                 "kind": "decision",
@@ -399,6 +426,7 @@ impl Gateway {
         &self,
         mut request: AgentRequest,
         principal: Option<&crate::security::AuthenticatedPrincipal>,
+        requested: Option<&str>,
     ) -> Result<GatewayResponse> {
         let started = now_ms();
         let trace_id = format!(
@@ -693,7 +721,15 @@ impl Gateway {
             latency_weight: 0.00002,
             tenant: tenant.clone(),
         };
-        let route: Option<RouteDecision> = self.router.decide(&routing_request)?;
+        let route: Option<RouteDecision> = self.router.decide_for_model(
+            &routing_request,
+            if self.provider_pool { requested } else { None },
+        )?;
+        if self.provider_pool && route.is_none() {
+            return Err(limen_core::LimenError::InvalidInput(
+                "no eligible model with an enabled provider".into(),
+            ));
+        }
         if let (Some(principal), Some(decision)) = (principal, &route) {
             if !principal.allows_model(&decision.model_id) {
                 let reason = format!(
@@ -958,7 +994,10 @@ impl Gateway {
                                 SpanKind::Gateway,
                                 started,
                             )
-                            .with_attribute("provider", upstream.name())
+                            .with_attribute(
+                                "provider",
+                                response.provider.as_deref().unwrap_or(upstream.name()),
+                            )
                             .finish(started),
                         );
                         Some(value)
@@ -1132,6 +1171,24 @@ mod tests {
     use crate::upstream::{MockUpstream, UpstreamResponse, Usage};
     use limen_audit::{Policy, ToolGraph};
     use serde_json::json;
+
+    #[test]
+    fn provider_example_restricts_chat_to_enabled_models() {
+        let mut config: GatewayConfig =
+            serde_json::from_str(include_str!("../../../examples/providers.json")).unwrap();
+        config.validate().unwrap();
+        config.providers[0].api_key_env = None;
+        let gateway = Gateway::with_upstream(&config, None).unwrap();
+        assert!(gateway
+            .invoke_for_model(request(vec![], "weather"), None, Some("missing"))
+            .is_err());
+        let result = gateway
+            .invoke_for_model(request(vec![], "weather"), None, Some("flash"))
+            .unwrap();
+        assert_eq!(result.route.unwrap().model_id, "flash");
+        config.providers[0].enabled = false;
+        assert!(Gateway::new(&config).is_err());
+    }
 
     fn request(calls: Vec<ToolCall>, intent: &str) -> AgentRequest {
         AgentRequest {
@@ -1525,6 +1582,7 @@ mod tests {
     fn records_real_usage_from_upstream_response() {
         let upstream = Arc::new(MockUpstream {
             response: UpstreamResponse {
+                provider: None,
                 id: "mock-1".into(),
                 model: "mock-model".into(),
                 content: "ok".into(),
@@ -1559,6 +1617,7 @@ mod tests {
     fn cost_divergence_is_alerted_and_audited() {
         let upstream = Arc::new(MockUpstream {
             response: UpstreamResponse {
+                provider: None,
                 id: "mock-cost".into(),
                 model: "mock-model".into(),
                 content: "ok".into(),
@@ -1597,6 +1656,7 @@ mod tests {
         fn chat(&self, _request: UpstreamRequest) -> Result<UpstreamResponse> {
             std::thread::sleep(std::time::Duration::from_millis(30));
             Ok(UpstreamResponse {
+                provider: None,
                 id: "slow-1".into(),
                 model: "gpt-4o-mini".into(),
                 content: "late".into(),

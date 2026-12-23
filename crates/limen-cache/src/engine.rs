@@ -129,6 +129,15 @@ impl Router {
 
     /// Pick the best (model, cache action) row of the decision table.
     pub fn decide(&self, request: &RoutingRequest) -> Result<Option<RouteDecision>> {
+        self.decide_for_model(request, None)
+    }
+
+    /// Restrict candidates before scoring, preserving KV pins and context limits.
+    pub fn decide_for_model(
+        &self,
+        request: &RoutingRequest,
+        requested: Option<&str>,
+    ) -> Result<Option<RouteDecision>> {
         let now = limen_core::now_ms();
         let all_families = self.families();
         let pinned = self
@@ -141,7 +150,9 @@ impl Router {
         let mut candidates: Vec<Candidate> = Vec::new();
 
         for model in &self.models {
-            if request.input_tokens > model.max_context {
+            if requested.is_some_and(|id| id != model.id)
+                || request.input_tokens > model.max_context
+            {
                 continue;
             }
             if let Some(pinned_model) = &pinned {

@@ -712,7 +712,8 @@ async fn chat_completions(
         tenant: request.tenant.clone(),
         identity: request.identity.clone(),
     };
-    let response = state.invoke_with_principal(agent_request, principal.as_ref())?;
+    let response =
+        state.invoke_for_model(agent_request, principal.as_ref(), Some(&request.model))?;
     let upstream = response.upstream.as_ref();
     let content = upstream
         .and_then(|value| value.get("content"))
@@ -746,6 +747,7 @@ async fn chat_completions(
             "trace_id": response.trace_id,
             "decision": response.decision,
             "stream_accepted": request.stream,
+    "provider": upstream.and_then(|v| v.get("provider")),
             "usage_source": response.audit.pointer("/usage/source").cloned().unwrap_or(JsonValue::Null)
         }
     })))
@@ -2483,6 +2485,7 @@ mod tests {
         ];
         let upstream = MockUpstream {
             response: UpstreamResponse {
+                provider: None,
                 id: "mock".into(),
                 model: "mock".into(),
                 content: String::new(),
