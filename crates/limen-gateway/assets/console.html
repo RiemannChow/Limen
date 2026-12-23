@@ -379,6 +379,24 @@
   .wf-detail .dv { color: var(--text); word-break: break-all; }
   @keyframes barIn { from { width: 0 !important; opacity: .2; } }
   @media (max-width: 900px) { .launch { grid-template-columns: 1fr; } .split { grid-template-columns: 1fr; } .kv { grid-template-columns: 108px 1fr; } .wf-name { width: 90px; } .wf-axis, .wf-detail { margin-left: 98px; } }
+  .schedule-bar {display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; margin-bottom:14px}
+  #p-schedule .metrics {margin-bottom:12px}
+  #p-schedule .value {font-size:19px; overflow-wrap:anywhere}
+  #schedule-feedback {color:var(--cyan);font-size:12px}
+  #schedule-table {white-space:nowrap; margin-top:0}
+  #schedule-table td {vertical-align:middle}
+  #schedule-table tr[draggable] {cursor:grab}
+  #schedule-table tr.drop {background:rgba(52,229,255,.12);outline:1px solid var(--cyan);outline-offset:-1px}
+  #schedule-table button {padding:4px 7px; margin-left:4px}
+  #schedule-table .switch {padding:3px;width:38px;border-radius:22px;background:var(--line);border:1px solid var(--muted);display:flex;margin:0}
+  #schedule-table .switch::before {content:"";width:14px;height:14px;background:white;border-radius:50%}
+  #schedule-table .switch[aria-checked=true] {background:var(--cyan);border-color:var(--cyan);justify-content:flex-end}
+  #schedule-table .switch[aria-checked=true]::before {background:var(--bg)}
+  #p-schedule small {display:block;color:var(--muted);font:12px var(--mono);margin-top:5px}
+  #schedule-history details {border-top:1px solid var(--line);font:12px var(--mono);overflow-wrap:anywhere}
+  #schedule-history summary {cursor:pointer;padding:14px 0;line-height:2}
+  #schedule-history .step {padding:8px 12px;border-left:2px solid var(--blue);margin:0 0 8px 10px;background:var(--bg-2);line-height:1.8}
+
 </style>
 </head>
 <body>
@@ -458,6 +476,7 @@
 
   <nav>
     <button class="tab active" data-panel="overview">总览</button>
+    <button class="tab" data-panel="schedule">模型调度</button>
     <button class="tab" data-panel="fleet">Agent 舰队</button>
     <button class="tab" data-panel="invoke">Invoke 流水线</button>
     <button class="tab" data-panel="audit">语义防火墙</button>
@@ -483,6 +502,41 @@
     <div class="card">
       <h2>计数器</h2>
       <pre id="overview-metrics">加载中…</pre>
+    </div>
+  </section>
+
+  <section class="panel" id="p-schedule">
+    <div class="card">
+      <div class="schedule-bar">
+        <h2>模型调度 <span id="schedule-mode" class="badge mute">连接中</span></h2>
+        <button class="ghost" id="schedule-refresh">刷新</button>
+      </div>
+      <div id="schedule-error" role="alert"></div>
+      <div id="schedule-empty" hidden>
+        <p class="note">当前网关没有配置多厂商线路。参考 <b>examples/providers.json</b> 填写模型映射、地址和密钥环境变量，再使用 <b>serve --config examples/providers.json</b> 启动网关。</p>
+        <button id="schedule-preview">体验调度演示</button>
+      </div>
+      <div id="schedule-live" hidden>
+        <div id="schedule-metrics" class="metrics"></div>
+        <p class="hint">节省估算按当天 UTC 免费线路返回的输入、输出 token 与逻辑模型单价计算。缺少用量和 SSE 的请求不计入。</p>
+        <div class="schedule-bar">
+          <h2>厂商优先级</h2>
+          <span id="schedule-feedback" role="status"></span>
+        </div>
+        <p class="hint" id="schedule-scope"></p>
+        <div style="overflow-x:auto">
+          <table id="schedule-table">
+            <thead><tr><th>优先级</th><th>启用</th><th>厂商 / 模型映射</th><th>计费</th><th>状态</th><th>调用</th><th>成功率</th><th>平均耗时</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <p class="note">统计从本进程启动开始。每次访问一家厂商计一次，耗时包含内部重试。跳过的线路不计入调用。SSE 按连接建立结果统计。</p>
+      </div>
+    </div>
+    <div class="card" id="schedule-log" hidden>
+      <h2>请求与故障切换</h2>
+      <p class="hint">最近 100 次调度 · 展开查看每次 HTTP 尝试及响应头耗时</p>
+      <div id="schedule-history"></div>
     </div>
   </section>
 
@@ -1207,6 +1261,152 @@ $('#sim-run').addEventListener('click', async () => {
     logEvent('路由模拟 · 综合增益 ' + num(d.score_gain) + 'x', 'ok');
   } catch (err) { showError('#sim-result', err); }
 });
+
+/* ---------- model scheduling ---------- */
+(() => {
+  const panel = $('#p-schedule'), body = $('#schedule-table tbody');
+  let state, demo = false, busy = false, drag = null, offset = 0;
+  const badge = (text, cls) => '<span class="badge ' + cls + '">' + esc(text) + '</span>';
+  const money = n => n > 0 && n < .000001 ? '< $0.000001' : '$' + n.toFixed(6);
+  const left = p => Math.ceil((p.open_until - Date.now() - offset) / 1000);
+  function status(p) {
+    if (!p.enabled) return badge('已停用','mute');
+    const limited = p.stats?.last_status === 429;
+    if (left(p) > 0) return badge((limited ? '限流 · ' : '') + '熔断 ' + left(p) + 's','bad');
+    if (limited) return badge('上次限流 429','warn');
+    if (!p.stats) return badge('待调用','mute');
+    return p.stats.last_success
+      ? badge('正常','ok') : badge('上次失败','bad');
+  }
+  function row(p, i) {
+    const s = p.stats, n = s?.calls || 0;
+    const button = (label, icon, move, disabled) =>
+      '<button class="ghost" aria-label="' + esc(label + p.name) + '" data-move="' + move + '"' +
+      (disabled ? ' disabled' : '') + '>' + icon + '</button>';
+    return '<tr draggable="true" data-index="' + i + '"><td class="mono">⠿ ' + (i + 1) +
+      button('上移 ', '↑', -1, !i) + button('下移 ', '↓', 1, i === state.providers.length - 1) +
+      '</td><td><button class="switch" role="switch" aria-label="启用 ' + esc(p.name) +
+      '" aria-checked="' + p.enabled + '"></button></td><td><b class="fleet-id">' + esc(p.name) +
+      '</b>' + Object.entries(p.models).map(([id,alias]) => '<small>' + esc(id) + ' → ' + esc(alias) + '</small>').join('') +
+      '</td><td>' + (p.free ? badge('免费','ok') : badge('付费','warn')) +
+      '</td><td class="health">' + status(p) + '</td><td class="num">' + n +
+      '</td><td class="num">' + (n ? (100*s.successes/n).toFixed(1) + '%' : '—') +
+      '</td><td class="mono">' + (n ? Math.round(s.total_ms/n) + ' ms' : '—') + '</td></tr>';
+  }
+  function historyItem(r, open) {
+    const labels = {open:'熔断跳过',deadline:'超时终止',ok:'成功',failed:'失败'};
+    const steps = r.steps.map(s => '<div class="step">' + badge(labels[s.result], s.result === 'ok' ? 'ok' : 'warn') +
+      ' ' + esc(s.name) + ' / ' + esc(s.alias) + (s.ms == null ? '' : ' · ' + s.ms + ' ms') +
+      (s.attempts || []).map((a,i) => '<small>' + (i ? '重试 ' + i : '首次请求') +
+        ' · ' + (a.status ? 'HTTP ' + a.status : '网络错误') + ' · ' + a.ms + ' ms</small>').join('') + '</div>').join('');
+    return '<details data-id="' + r.id + '"' + (open ? ' open' : '') + '><summary>' +
+      badge(r.success ? '成功' : '失败',r.success ? 'ok' : 'bad') + ' ' + new Date(r.time).toLocaleString() +
+      ' · #' + r.id + (r.stream ? ' SSE' : '') + ' · ' + esc(r.model) + '　' +
+      r.steps.map(s => esc(s.name)).join(' → ') + '</summary>' +
+      (r.trace ? '<small>Trace · ' + esc(r.trace) + '</small>' : '') + (steps || '没有可用线路') + '</details>';
+  }
+  function paint(data) {
+    state = data;
+    offset = (data.now || Date.now()) - Date.now();
+    const empty = !data.providers.length;
+    $('#schedule-empty').hidden = !empty;
+    $('#schedule-live').hidden = $('#schedule-log').hidden = empty;
+    $('#schedule-mode').textContent = demo ? '模拟数据 · 不发送请求' : empty ? '未配置' : '实时 · 5s';
+    $('#schedule-refresh').textContent = demo ? '退出演示' : '刷新';
+    if (empty) { body.replaceChildren(); return; }
+    $('#schedule-scope').textContent = '拖动行或使用箭头调整顺序。' + (demo ? '演示修改只在本页有效。' : '修改立即作用于本实例的新请求，重启恢复配置文件。');
+    const hit = data.latest;
+    $('#schedule-metrics').innerHTML = metric('最近命中厂商',hit?.name || '—','c-blue') +
+      metric('实际请求模型',hit?.alias || '—','c-teal') +
+      metric('启用线路', data.providers.filter(p => p.enabled).length + ' / ' + data.providers.length,'c-amber') +
+      metric('今日节省估算 · USD',money(data.saved_usd),'c-green');
+    const focus = document.activeElement;
+    const selector = body.contains(focus) ? [focus.closest('tr').dataset.index,focus.dataset.move] : null;
+    body.innerHTML = data.providers.map(row).join('');
+    if (selector) body.rows[selector[0]]?.querySelector(selector[1] ? '[data-move="' + selector[1] + '"]' : '.switch')?.focus({preventScroll:true});
+    const open = new Set($$('#schedule-history details[open]').map(d => d.dataset.id));
+    $('#schedule-history').innerHTML = data.history.map(r => historyItem(r,open.has(String(r.id)))).join('') ||
+      '<div class="note">等待首次调度。可在 Invoke 流水线发起请求。</div>';
+  }
+  async function sync(next) {
+    if (busy || demo || drag !== null) return;
+    busy = true;
+    $('#schedule-error').replaceChildren();
+    try {
+      const opts = next ? {method:'POST', body:JSON.stringify({revision:state.revision,
+        providers:next.map(({name,enabled}) => ({name,enabled}))})} : {};
+      paint(await api('/v1/providers',opts));
+      if (next) $('#schedule-feedback').textContent = '已生效 · 版本 ' + state.revision;
+    } catch (e) {
+      $('#schedule-feedback').textContent = '';
+      showError('#schedule-error',e);
+      if (!next) {
+        $('#schedule-live').hidden = $('#schedule-log').hidden = true;
+        $('#schedule-mode').textContent = '连接失败';
+      }
+    } finally {busy = false;}
+  }
+  function change(i, to) {
+    if (busy) return;
+    const rows = state.providers.slice();
+    if (to == null) {
+      const p = rows[i];
+      if (!demo && !p.enabled && !p.free && !confirm('启用付费线路 ' + p.name + ' 可能产生费用，继续吗？')) return;
+      rows[i] = {...p,enabled:!p.enabled};
+    } else if (i !== to) rows.splice(to,0,rows.splice(i,1)[0]);
+    else return;
+    if (demo) paint({...state,now:Date.now(),providers:rows});
+    else sync(rows);
+  }
+  body.onclick = e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    const i = Number(b.closest('tr').dataset.index);
+    change(i,b.dataset.move ? i + Number(b.dataset.move) : null);
+  };
+  body.ondragstart = e => {
+    if (busy) return e.preventDefault();
+    drag = Number(e.target.closest('tr').dataset.index);
+    e.dataTransfer.setData('text/plain',String(drag));
+    e.dataTransfer.effectAllowed = 'move';
+  };
+  function clearDrop() { body.querySelector('.drop')?.classList.remove('drop'); }
+  body.ondragover = e => {
+    if (drag == null) return;
+    e.preventDefault();
+    clearDrop();
+    e.target.closest('tr')?.classList.add('drop');
+  };
+  body.ondragend = () => { drag = null; clearDrop(); };
+  body.ondrop = e => {
+    e.preventDefault();
+    if (drag == null) return;
+    const from = drag, row = e.target.closest('tr');
+    body.ondragend();
+    if (row) change(from,Number(row.dataset.index));
+  };
+  $('#schedule-preview').onclick = () => {
+    if (busy) return;
+    demo = true;
+    const now = Date.now();
+    const providers = ['Aurora','Nimbus','Atlas'].map((name,i) => ({
+      name, enabled:i !== 2, free:i !== 2, models:{flash:name.toLowerCase() + '/flash'},
+      open_until:i ? 0 : now + 60000,
+      stats:i === 2 ? null : {calls:i ? 17 : 50,successes:i ? 17 : 49,total_ms:i ? 5950 : 14300,last_success:!!i,last_status:i ? 200 : 429}
+    }));
+    const steps = providers.slice(0,2).map((p,i) => ({name:p.name,alias:p.models.flash,ms:i ? 350 : 32,
+      attempts:[{status:p.stats.last_status,ms:i ? 350 : 32}],result:i ? 'ok' : 'failed'}));
+    paint({now,providers,latest:steps[1],saved_usd:.0426,history:[{id:1,time:now,model:'flash',success:true,steps}]});
+  };
+  $('#schedule-refresh').onclick = () => { demo = false; sync(); };
+  $('[data-panel="schedule"]').addEventListener('click',() => sync());
+  setInterval(() => {
+    if (panel.classList.contains('active') && !document.hidden && drag === null && state)
+      $$('#schedule-table .health').forEach((cell,i) => {cell.innerHTML = status(state.providers[i]);});
+  },1000);
+  setInterval(() => {if (panel.classList.contains('active') && !document.hidden) sync();},5000);
+  if (location.hash === '#schedule') goTab('schedule');
+})();
 
 /* ---------- credential bootstrap ---------- */
 $('#cred-btn').addEventListener('click', askCred);

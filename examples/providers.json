@@ -6,7 +6,7 @@
   }],
   "providers": [
     {
-      "name": "included-quota", "enabled": true,
+      "name": "included-quota", "free": true, "enabled": true,
       "models": {"flash": "vendor-a/flash"},
       "api_key_env": "VENDOR_A_KEY",
       "http": {
@@ -16,7 +16,7 @@
       }
     },
     {
-      "name": "paid-backup", "enabled": false,
+      "name": "paid-backup", "free": false, "enabled": false,
       "models": {"flash": "flash-v1"},
       "api_key_env": "VENDOR_B_KEY",
       "http": {"endpoint": "https://b.example.com/v1/chat/completions", "max_retries": 0}

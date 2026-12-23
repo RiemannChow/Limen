@@ -116,9 +116,9 @@ impl Gateway {
 
     pub fn new(config: &GatewayConfig) -> Result<Self> {
         let upstream: Option<Arc<dyn Upstream>> = match &config.upstream {
-            None if !config.providers.is_empty() => {
-                Some(Arc::new(crate::providers::Pool::new(&config.providers)?))
-            }
+            None if !config.providers.is_empty() => Some(Arc::new(
+                crate::providers::Pool::with_prices(&config.providers, config.models())?,
+            )),
             Some(upstream_config) => Some(Arc::new(HttpUpstream::new(upstream_config.clone())?)),
             None => None,
         };
@@ -143,9 +143,14 @@ impl Gateway {
                 config
                     .providers
                     .iter()
-                    .any(|p| p.enabled && p.models.contains_key(&model.id))
+                    .any(|p| p.models.contains_key(&model.id))
             });
-            if models.is_empty() {
+            if !models.iter().any(|m| {
+                config
+                    .providers
+                    .iter()
+                    .any(|p| p.enabled && p.models.contains_key(&m.id))
+            }) {
                 return Err(limen_core::LimenError::InvalidInput(
                     "no enabled provider covers a configured model".into(),
                 ));
@@ -721,10 +726,15 @@ impl Gateway {
             latency_weight: 0.00002,
             tenant: tenant.clone(),
         };
-        let route: Option<RouteDecision> = self.router.decide_for_model(
-            &routing_request,
-            if self.provider_pool { requested } else { None },
-        )?;
+        let available = self
+            .upstream
+            .as_ref()
+            .and_then(|u| u.pool())
+            .map(|pool| pool.available());
+        let route: Option<RouteDecision> = self.router.decide_matching(&routing_request, |id| {
+            (!self.provider_pool || requested.is_none_or(|want| want == id))
+                && available.as_ref().is_none_or(|ids| ids.contains(id))
+        })?;
         if self.provider_pool && route.is_none() {
             return Err(limen_core::LimenError::InvalidInput(
                 "no eligible model with an enabled provider".into(),
@@ -855,7 +865,7 @@ impl Gateway {
                             .saturating_sub(now_ms().saturating_sub(started) as u64),
                     )
                 };
-                match upstream.chat_with_deadline(call, remaining) {
+                match upstream.chat_traced(call, remaining, &trace_id) {
                     Ok(response) => {
                         let value = serde_json::to_value(&response)?;
                         let estimated_cost =

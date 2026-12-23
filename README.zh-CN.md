@@ -39,11 +39,19 @@ cargo run -p limen-gateway -- serve --config examples/config.json
 
 ## 多厂商优先级调度
 
-参考[配置示例](examples/providers.json)，替换示例地址、模型别名、上下文限制和价格，设置已启用厂商对应的环境变量。使用 `cargo run -p limen-gateway -- serve --config examples/providers.json` 启动。配置中 `providers` 和旧版 `upstream` 二选一，调整顺序或开关后重启。
+参考[配置示例](examples/providers.json)，替换示例地址、模型别名、上下文限制和价格，设置已启用厂商对应的环境变量。使用 `cargo run -p limen-gateway -- serve --config examples/providers.json` 启动。配置中 `providers` 和旧版 `upstream` 二选一，修改配置文件后重启。
 
 聊天接口传入 `model: "flash"`，调用接口会在有可用厂商的逻辑模型中自动选择。各厂商的 `models` 将逻辑模型名映射到实际模型名。按数组顺序优先使用套餐内额度，示例默认关闭付费备用线路。每个启用的厂商都有可能收到提示词。网关不查询余额，也不保证免费，费用按逻辑模型配置估算。
 
 本地重试结束后，遇到 HTTP 429、5xx、网络故障或熔断会切换到下一条匹配线路，其他 4xx 会终止请求。各次聊天尝试共用一个截止时间，响应中的 `limen.provider` 标明实际厂商。SSE 只在流建立前切换。网络故障后的重试可能重复计费。
+
+### 调度看板
+
+打开[模型调度](http://localhost:8080/console#schedule)。未配置厂商时可进入浏览器本地演示。接入厂商后，拖动行或点击箭头调整优先级，用开关启停线路。修改会写入审计记录，对当前实例的新请求生效，重启后恢复文件配置。启用付费厂商可能产生费用。向其他用户开放网关前请启用鉴权。
+
+面板每 5 秒刷新。每次访问一家厂商计一次调用，平均耗时包含该厂商的重试，熔断跳过不计入调用。SSE 只统计连接建立结果。最近 100 次调度可展开查看逐次 HTTP 记录。历史和计数保存在内存中。只有配置 `free: true` 的线路计入当日 UTC 节省估算，按聊天响应的输入、输出 token 和逻辑模型配置单价计算，不含流式请求和缺失用量的响应。估算不改变账单和预算。
+
+`GET /v1/providers` 返回运行时状态。POST 提交当前 `revision` 和由 `{name, enabled}` 组成的完整有序 `providers` 数组，过期版本会被拒绝。启用鉴权时，两种操作都要求 operator 权限。
 
 ## 一次请求，端到端
 
@@ -90,6 +98,7 @@ curl -s http://127.0.0.1:8080/v1/invoke -H 'content-type: application/json' -d '
 | `GET` | `/v1/audit/changes?limit=` | 仅状态变更，含操作者、动作、目标与摘要 |
 | `GET` | `/v1/audit/verify` | 验证 SHA-256 哈希链；需读取响应体中的 `ok` |
 | `GET` | `/v1/audit/status` | 链尖、轮转次数、sink 与锚点错误——只有计数，不含条目 |
+| `GET`、`POST` | `/v1/providers` | 查看厂商状态与请求记录，调整优先级及开关 |
 | `POST` | `/v1/cache/simulate` | 联合调度 vs 纯比价模拟 |
 | `GET` | `/v1/cache/compat` | KV 兼容性注册表统计 |
 | `POST` | `/v1/cache/pin` | 把某个提示前缀固定到某个模型 |

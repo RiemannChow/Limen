@@ -138,6 +138,15 @@ impl Router {
         request: &RoutingRequest,
         requested: Option<&str>,
     ) -> Result<Option<RouteDecision>> {
+        self.decide_matching(request, |id| requested.is_none_or(|want| want == id))
+    }
+
+    /// Exclude unavailable routes before scoring or updating the cache.
+    pub fn decide_matching(
+        &self,
+        request: &RoutingRequest,
+        eligible: impl Fn(&str) -> bool,
+    ) -> Result<Option<RouteDecision>> {
         let now = limen_core::now_ms();
         let all_families = self.families();
         let pinned = self
@@ -150,9 +159,7 @@ impl Router {
         let mut candidates: Vec<Candidate> = Vec::new();
 
         for model in &self.models {
-            if requested.is_some_and(|id| id != model.id)
-                || request.input_tokens > model.max_context
-            {
+            if !eligible(&model.id) || request.input_tokens > model.max_context {
                 continue;
             }
             if let Some(pinned_model) = &pinned {

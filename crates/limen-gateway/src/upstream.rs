@@ -122,6 +122,17 @@ impl UpstreamConfig {
 
 /// Provider-neutral adapter used by the gateway pipeline.
 pub trait Upstream: Send + Sync {
+    fn pool(&self) -> Option<&crate::providers::Pool> {
+        None
+    }
+    fn chat_traced(
+        &self,
+        request: UpstreamRequest,
+        deadline: Option<u64>,
+        _trace: &str,
+    ) -> Result<UpstreamResponse> {
+        self.chat_with_deadline(request, deadline)
+    }
     fn name(&self) -> &'static str;
     fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse>;
 
@@ -206,7 +217,16 @@ impl HttpUpstream {
             .unwrap_or(self.config.timeout_ms)
     }
 
-    fn chat_bounded(&self, request: UpstreamRequest, timeout_ms: u64) -> Result<UpstreamResponse> {
+    pub fn open_until(&self) -> u64 {
+        self.breaker.open_until_ms.load(Ordering::Relaxed)
+    }
+    pub fn observed_chat(
+        &self,
+        request: UpstreamRequest,
+        deadline: Option<u64>,
+        attempts: &mut Vec<Attempt>,
+    ) -> Result<UpstreamResponse> {
+        let timeout_ms = self.bounded_timeout_ms(deadline);
         if timeout_ms == 0 {
             return Err(LimenError::Capacity(
                 "request deadline exceeded before upstream call".into(),
@@ -236,22 +256,22 @@ impl HttpUpstream {
             if let Some(header) = &auth {
                 call = call.set("Authorization", header);
             }
-            match call.send_json(serde_json::to_value(&request)?) {
+            match send(call, serde_json::to_value(&request)?, attempts) {
                 Ok(response) => {
                     let body: Json = response.into_json()?;
                     let parsed = parse_openai_response(&body)?;
                     self.breaker.record_success();
                     return Ok(parsed);
                 }
-                Err(ureq::Error::Status(code, _)) => {
+                Err(HttpFailure::Status(code)) => {
                     last_error = format!("upstream returned HTTP {code}");
                     if (500..600).contains(&code) || code == 429 {
                         continue;
                     }
                     return Err(LimenError::Storage(last_error));
                 }
-                Err(error) => {
-                    last_error = error.to_string();
+                Err(HttpFailure::Transport(error)) => {
+                    last_error = error;
                 }
             }
         }
@@ -272,8 +292,7 @@ impl Upstream for HttpUpstream {
     }
 
     fn chat(&self, request: UpstreamRequest) -> Result<UpstreamResponse> {
-        let timeout = self.config.timeout_ms;
-        self.chat_bounded(request, timeout)
+        self.observed_chat(request, None, &mut Vec::new())
     }
 
     fn chat_with_deadline(
@@ -281,13 +300,55 @@ impl Upstream for HttpUpstream {
         request: UpstreamRequest,
         deadline_ms: Option<u64>,
     ) -> Result<UpstreamResponse> {
-        let timeout = self.bounded_timeout_ms(deadline_ms);
-        self.chat_bounded(request, timeout)
+        self.observed_chat(request, deadline_ms, &mut Vec::new())
     }
 
     fn stream(
         &self,
         request: UpstreamRequest,
+    ) -> Result<Box<dyn Iterator<Item = Result<String>> + Send>> {
+        self.observed_stream(request, &mut Vec::new())
+    }
+}
+
+#[derive(Serialize)]
+pub struct Attempt {
+    pub status: u16,
+    pub ms: u64,
+}
+
+enum HttpFailure {
+    Status(u16),
+    Transport(String),
+}
+
+fn send(
+    call: ureq::Request,
+    body: Json,
+    attempts: &mut Vec<Attempt>,
+) -> std::result::Result<ureq::Response, HttpFailure> {
+    let start = std::time::Instant::now();
+    let result = call.send_json(body);
+    let status = match &result {
+        Ok(response) => response.status(),
+        Err(ureq::Error::Status(code, _)) => *code,
+        Err(_) => 0,
+    };
+    attempts.push(Attempt {
+        status,
+        ms: start.elapsed().as_millis() as u64,
+    });
+    result.map_err(|error| match error {
+        ureq::Error::Status(code, _) => HttpFailure::Status(code),
+        other => HttpFailure::Transport(other.to_string()),
+    })
+}
+
+impl HttpUpstream {
+    pub fn observed_stream(
+        &self,
+        request: UpstreamRequest,
+        attempts: &mut Vec<Attempt>,
     ) -> Result<Box<dyn Iterator<Item = Result<String>> + Send>> {
         use std::io::BufRead;
 
@@ -297,9 +358,9 @@ impl Upstream for HttpUpstream {
         if let Some(key) = &self.config.api_key {
             call = call.set("Authorization", &format!("Bearer {key}"));
         }
-        let response = match call.send_json(serde_json::to_value(request)?) {
+        let response = match send(call, serde_json::to_value(request)?, attempts) {
             Ok(response) => response,
-            Err(ureq::Error::Status(code, _)) => {
+            Err(HttpFailure::Status(code)) => {
                 if code != 429 && !(500..600).contains(&code) {
                     return Err(LimenError::Storage(format!(
                         "upstream stream returned HTTP {code}"
@@ -313,12 +374,12 @@ impl Upstream for HttpUpstream {
                     "upstream stream returned HTTP {code}"
                 )));
             }
-            Err(error) => {
+            Err(HttpFailure::Transport(error)) => {
                 self.breaker.record_failure(
                     self.config.breaker_threshold,
                     self.config.breaker_cooldown_ms,
                 );
-                return Err(LimenError::Capacity(error.to_string()));
+                return Err(LimenError::Capacity(error));
             }
         };
         self.breaker.record_success();
